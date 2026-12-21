@@ -1,0 +1,17 @@
+{
+  "recommendations": [
+    "rust-lang.rust-analyzer",
+    "vadimcn.vscode-lldb",
+    "tamasfe.even-better-toml",
+    "fill-labs.dependi",
+    "usernamehw.errorlens",
+    "eamodio.gitlens",
+    "Gruntfuggly.todo-tree",
+    "EditorConfig.EditorConfig",
+    "yzhang.markdown-all-in-one",
+    "PKief.material-icon-theme"
+  ],
+  "unwantedRecommendations": [
+    "rust-lang.rust"
+  ]
+}

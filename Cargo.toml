@@ -1,0 +1,40 @@
+[package]
+name = "luma-control"
+version = "1.0.0"
+edition = "2021"
+description = "Hafif ve güvenilir Windows parlaklık ve kontrast kontrol uygulaması (DDC/CI + WMI)"
+
+[[bin]]
+name = "LumaControl"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+tray-icon = "0.19"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dependencies.windows]
+version = "0.58"
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Devices_Display",
+    "Win32_System_Com",
+    "Win32_System_Wmi",
+    "Win32_System_Variant",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+    "Win32_UI_ColorSystem",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
