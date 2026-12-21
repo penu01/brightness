@@ -77,6 +77,7 @@ pub fn write_brightness(
         VCP_LUMINANCE,
         percent,
         max_vcp_hint,
+        |pm, min_b, cur_b, max_b| unsafe { GetMonitorBrightness(pm, min_b, cur_b, max_b) },
         |pm, val| unsafe { SetMonitorBrightness(pm, val) },
         "DDC/CI parlaklık yazma başarısız",
     )
@@ -103,9 +104,42 @@ pub fn write_contrast(
         VCP_CONTRAST,
         percent,
         max_vcp_hint,
+        |pm, min_c, cur_c, max_c| unsafe { GetMonitorContrast(pm, min_c, cur_c, max_c) },
         |pm, val| unsafe { SetMonitorContrast(pm, val) },
         "DDC/CI kontrast yazma başarısız",
     )
+}
+
+fn vcp_to_percent(current: u32, maximum: u32) -> Option<u32> {
+    if maximum == 0 {
+        return None;
+    }
+    let pct = ((current as f64 / maximum as f64) * 100.0).round() as u32;
+    Some(pct.min(100))
+}
+
+fn percent_to_vcp(percent: u32, max_vcp_hint: Option<u32>) -> u32 {
+    let clamped = percent.min(100);
+    let max_val = max_vcp_hint.filter(|&m| m > 0).unwrap_or(100);
+    ((clamped as f64 / 100.0) * max_val as f64).round() as u32
+}
+
+fn range_to_percent(current: u32, min_v: u32, max_v: u32) -> Option<u32> {
+    if max_v <= min_v {
+        return None;
+    }
+    let pct =
+        (((current.saturating_sub(min_v)) as f64 / (max_v - min_v) as f64) * 100.0).round() as u32;
+    Some(pct.min(100))
+}
+
+fn percent_to_range(percent: u32, min_v: u32, max_v: u32) -> u32 {
+    if max_v <= min_v {
+        return min_v;
+    }
+    let clamped = percent.min(100);
+    let span = max_v - min_v;
+    min_v + ((clamped as f64 / 100.0) * span as f64).round() as u32
 }
 
 fn read_vcp_or_hl<F>(
@@ -145,28 +179,26 @@ where
                     &mut current,
                     Some(&mut maximum),
                 );
-                if ok != 0 && maximum > 0 {
-                    let pct = ((current as f64 / maximum as f64) * 100.0).round() as u32;
-                    return Ok(DdcValue {
-                        percent: pct.min(100),
-                        max_value: maximum,
-                    });
+                if ok != 0 {
+                    if let Some(percent) = vcp_to_percent(current, maximum) {
+                        return Ok(DdcValue {
+                            percent,
+                            max_value: maximum,
+                        });
+                    }
                 }
 
                 // 2. Fallback to High-level API
                 let mut min_v: u32 = 0;
                 let mut cur_v: u32 = 0;
                 let mut max_v: u32 = 0;
-                if hl_get(pm.hPhysicalMonitor, &mut min_v, &mut cur_v, &mut max_v) != 0
-                    && max_v > min_v
-                {
-                    let pct = (((cur_v.saturating_sub(min_v)) as f64 / (max_v - min_v) as f64)
-                        * 100.0)
-                        .round() as u32;
-                    return Ok(DdcValue {
-                        percent: pct.min(100),
-                        max_value: max_v,
-                    });
+                if hl_get(pm.hPhysicalMonitor, &mut min_v, &mut cur_v, &mut max_v) != 0 {
+                    if let Some(percent) = range_to_percent(cur_v, min_v, max_v) {
+                        return Ok(DdcValue {
+                            percent,
+                            max_value: max_v,
+                        });
+                    }
                 }
             }
         }
@@ -177,21 +209,21 @@ where
     Err(last_err)
 }
 
-fn write_vcp_or_hl<F>(
+fn write_vcp_or_hl<FG, FS>(
     hmonitor_raw: isize,
     vcp_code: u8,
     percent: u32,
     max_vcp_hint: Option<u32>,
-    hl_set: F,
+    hl_get: FG,
+    hl_set: FS,
     err_msg: &str,
 ) -> Result<(), String>
 where
-    F: Fn(windows::Win32::Foundation::HANDLE, u32) -> i32,
+    FG: Fn(windows::Win32::Foundation::HANDLE, *mut u32, *mut u32, *mut u32) -> i32,
+    FS: Fn(windows::Win32::Foundation::HANDLE, u32) -> i32,
 {
     let hmonitor = HMONITOR(hmonitor_raw as *mut _);
-    let clamped = percent.min(100);
-    let max_val = max_vcp_hint.filter(|&m| m > 0).unwrap_or(100);
-    let target_vcp = ((clamped as f64 / 100.0) * max_val as f64).round() as u32;
+    let target_vcp = percent_to_vcp(percent, max_vcp_hint);
 
     let mut last_err = String::new();
 
@@ -208,23 +240,89 @@ where
             }
         };
 
+        let mut any_ok = false;
         for pm in &guard.monitors {
             unsafe {
-                // 1. Low-level VCP feature
+                // 1. Low-level VCP feature (scaling unchanged: 0..=max_vcp)
                 if SetVCPFeature(pm.hPhysicalMonitor, vcp_code, target_vcp) != 0 {
-                    return Ok(());
+                    any_ok = true;
+                    continue;
                 }
 
-                // 2. Fallback to High-level API (expects a value in the monitor's own min..max
-                //    range, i.e. the same scale as `target_vcp`, not a 0..100 percentage)
-                if hl_set(pm.hPhysicalMonitor, target_vcp) != 0 {
-                    return Ok(());
+                // 2. Fallback to High-level API: query the monitor's own min..=max range
+                //    so non-zero minimums are preserved instead of sending out-of-range values
+                let mut min_v: u32 = 0;
+                let mut cur_v: u32 = 0;
+                let mut max_v: u32 = 0;
+                let hl_target = if hl_get(pm.hPhysicalMonitor, &mut min_v, &mut cur_v, &mut max_v)
+                    != 0
+                    && max_v > min_v
+                {
+                    percent_to_range(percent, min_v, max_v)
+                } else {
+                    target_vcp
+                };
+
+                if hl_set(pm.hPhysicalMonitor, hl_target) != 0 {
+                    any_ok = true;
                 }
             }
+        }
+
+        if any_ok {
+            return Ok(());
         }
 
         last_err = err_msg.to_string();
     }
 
     Err(last_err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vcp_scaling_preserves_zero_based_behavior() {
+        assert_eq!(vcp_to_percent(0, 100), Some(0));
+        assert_eq!(vcp_to_percent(50, 100), Some(50));
+        assert_eq!(vcp_to_percent(128, 255), Some(50));
+        assert_eq!(vcp_to_percent(300, 100), Some(100));
+        assert_eq!(vcp_to_percent(50, 0), None);
+
+        assert_eq!(percent_to_vcp(0, Some(255)), 0);
+        assert_eq!(percent_to_vcp(50, Some(255)), 128);
+        assert_eq!(percent_to_vcp(100, Some(255)), 255);
+        assert_eq!(percent_to_vcp(150, Some(255)), 255);
+        assert_eq!(percent_to_vcp(50, None), 50);
+        assert_eq!(percent_to_vcp(50, Some(0)), 50);
+    }
+
+    #[test]
+    fn high_level_range_scaling_preserves_nonzero_minimum() {
+        assert_eq!(percent_to_range(0, 20, 100), 20);
+        assert_eq!(percent_to_range(50, 20, 100), 60);
+        assert_eq!(percent_to_range(100, 20, 100), 100);
+        assert_eq!(percent_to_range(150, 20, 100), 100);
+
+        assert_eq!(range_to_percent(20, 20, 100), Some(0));
+        assert_eq!(range_to_percent(60, 20, 100), Some(50));
+        assert_eq!(range_to_percent(100, 20, 100), Some(100));
+        // Current below min_v saturates cleanly to 0%
+        assert_eq!(range_to_percent(10, 20, 100), Some(0));
+        // Invalid ranges
+        assert_eq!(range_to_percent(50, 100, 100), None);
+        assert_eq!(range_to_percent(50, 100, 20), None);
+        assert_eq!(percent_to_range(50, 100, 100), 100);
+        assert_eq!(percent_to_range(50, 100, 20), 100);
+    }
+
+    #[test]
+    fn high_level_range_round_trips_custom_bounds() {
+        for pct in [0, 25, 50, 75, 100] {
+            let raw = percent_to_range(pct, 10, 210);
+            assert_eq!(range_to_percent(raw, 10, 210), Some(pct));
+        }
+    }
 }
