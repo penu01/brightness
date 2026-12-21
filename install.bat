@@ -32,7 +32,7 @@ if errorlevel 1 (
 )
 
 echo [3/4] Baslat Menusu kisayolu olusturuluyor...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ws = New-Object -ComObject WScript.Shell; $sc = $ws.CreateShortcut([Environment]::GetFolderPath('Programs') + '\LumaControl.lnk'); $sc.TargetPath = '%INSTALL_DIR%\LumaControl.exe'; $sc.WorkingDirectory = '%INSTALL_DIR%'; $sc.Description = 'Windows Parlaklik ve Kontrast Kontrolu'; $sc.IconLocation = '%INSTALL_DIR%\LumaControl.exe,0'; $sc.Save()"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$dir = $env:INSTALL_DIR; $exe = Join-Path $dir 'LumaControl.exe'; $ws = New-Object -ComObject WScript.Shell; $sc = $ws.CreateShortcut((Join-Path ([Environment]::GetFolderPath('Programs')) 'LumaControl.lnk')); $sc.TargetPath = $exe; $sc.WorkingDirectory = $dir; $sc.Description = 'Windows Parlaklik ve Kontrast Kontrolu'; $sc.IconLocation = ($exe + ',0'); $sc.Save()"
 
 echo [4/4] LumaControl baslatiliyor...
 start "" "%INSTALL_DIR%\LumaControl.exe"
