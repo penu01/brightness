@@ -1,25 +1,26 @@
 use crate::config;
 use eframe::egui;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOPMOST,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WM_CLOSE,
+    EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindow, PostMessageW,
+    SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOZORDER,
+    SW_SHOW, WM_CLOSE,
 };
 
-#[derive(Debug, Clone)]
+static FLYOUT_HWND: AtomicIsize = AtomicIsize::new(0);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayAction {
     ShowWindow,
     HideWindow,
-    Refresh,
     ToggleAutostart,
     Quit,
 }
@@ -30,19 +31,83 @@ pub struct AppTray {
     pending_actions: Arc<Mutex<Vec<TrayAction>>>,
 }
 
-fn find_flyout_hwnd(window_title: &str) -> Option<windows::Win32::Foundation::HWND> {
-    let wide: Vec<u16> = window_title
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+fn is_own_window(hwnd: HWND, expected_pid: u32) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
     unsafe {
-        let hwnd = FindWindowW(PCWSTR::null(), PCWSTR(wide.as_ptr())).ok()?;
-        if hwnd.is_invalid() {
-            None
-        } else {
-            Some(hwnd)
+        if !IsWindow(hwnd).as_bool() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        pid == expected_pid
+    }
+}
+
+struct FindOwnWindowState<'a> {
+    expected_pid: u32,
+    expected_title: &'a str,
+    found: Option<HWND>,
+}
+
+unsafe extern "system" fn enum_own_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let state = &mut *(lparam.0 as *mut FindOwnWindowState<'_>);
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid != state.expected_pid {
+        return BOOL(1);
+    }
+
+    let mut buf = [0u16; 256];
+    let len = GetWindowTextW(hwnd, &mut buf);
+    if len > 0 {
+        let title = String::from_utf16_lossy(&buf[..len as usize]);
+        if title == state.expected_title {
+            state.found = Some(hwnd);
+            return BOOL(0);
         }
     }
+
+    BOOL(1)
+}
+
+/// Resolves the flyout's `HWND` by matching both our own process ID and window title,
+/// caching the verified handle to avoid matching unrelated windows via title-only `FindWindowW`.
+fn find_flyout_hwnd(window_title: &str) -> Option<HWND> {
+    let pid = std::process::id();
+    let cached = FLYOUT_HWND.load(Ordering::Acquire);
+    if cached != 0 {
+        let hwnd = HWND(cached as *mut _);
+        if is_own_window(hwnd, pid) {
+            return Some(hwnd);
+        }
+        FLYOUT_HWND.store(0, Ordering::Release);
+    }
+
+    let mut state = FindOwnWindowState {
+        expected_pid: pid,
+        expected_title: window_title,
+        found: None,
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_own_window_proc),
+            LPARAM(&mut state as *mut FindOwnWindowState<'_> as isize),
+        );
+    }
+    if let Some(hwnd) = state.found {
+        FLYOUT_HWND.store(hwnd.0 as isize, Ordering::Release);
+        return Some(hwnd);
+    }
+    None
+}
+
+/// Coalesces visibility actions so a queued `HideWindow` (not drained while parked off-screen)
+/// cannot run right before a subsequent `ShowWindow` and cause a redundant hide/show flicker.
+fn push_visibility_action(queue: &mut Vec<TrayAction>, action: TrayAction) {
+    queue.retain(|a| !matches!(a, TrayAction::ShowWindow | TrayAction::HideWindow));
+    queue.push(action);
 }
 
 pub fn win32_apply_win11_corners(window_title: &str) {
@@ -105,6 +170,7 @@ impl AppTray {
         last_focus_hide: Arc<Mutex<Option<Instant>>>,
         quit_requested: Arc<AtomicBool>,
         autostart_enabled: Arc<AtomicBool>,
+        on_refresh: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, String> {
         let icon = build_sun_icon()?;
 
@@ -159,15 +225,14 @@ impl AppTray {
             if vis_cb.load(Ordering::SeqCst) {
                 vis_cb.store(false, Ordering::SeqCst);
                 if let Ok(mut q) = queue.lock() {
-                    q.push(TrayAction::HideWindow);
+                    push_visibility_action(&mut q, TrayAction::HideWindow);
                 }
-                // Do NOT call request_repaint() after SW_HIDE: Windows never sends WM_PAINT to
-                // a hidden HWND, which leaves eframe stuck in ControlFlow::Poll (100% core spin).
+                // Do NOT call request_repaint() after hiding: let the parked 1x1 window stay idle.
                 win32_hide_flyout(title);
             } else {
                 vis_cb.store(true, Ordering::SeqCst);
                 if let Ok(mut q) = queue.lock() {
-                    q.push(TrayAction::ShowWindow);
+                    push_visibility_action(&mut q, TrayAction::ShowWindow);
                 }
                 win32_show_flyout(title);
                 ctx_cb.request_repaint();
@@ -208,9 +273,9 @@ impl AppTray {
                 if event.id == id_toggle {
                     trigger_toggle(&title, &queue, &ctx_cb, &vis_cb, &hide_ts);
                 } else if event.id == id_refresh {
-                    if let Ok(mut q) = queue.lock() {
-                        q.push(TrayAction::Refresh);
-                    }
+                    // Trigger the background worker directly so Refresh works even while hidden
+                    // without waking the paused UI loop or double-refreshing on next open.
+                    on_refresh();
                     if vis_cb.load(Ordering::SeqCst) {
                         ctx_cb.request_repaint();
                     }
@@ -315,4 +380,31 @@ fn build_sun_icon() -> Result<Icon, String> {
     }
 
     Icon::from_rgba(rgba, SIZE as u32, SIZE as u32).map_err(|e| format!("İkon oluşturulamadı: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_visibility_action_drops_superseded_hide_before_show() {
+        let mut queue = vec![TrayAction::ToggleAutostart];
+        push_visibility_action(&mut queue, TrayAction::HideWindow);
+        assert_eq!(
+            queue,
+            vec![TrayAction::ToggleAutostart, TrayAction::HideWindow]
+        );
+
+        push_visibility_action(&mut queue, TrayAction::ShowWindow);
+        assert_eq!(
+            queue,
+            vec![TrayAction::ToggleAutostart, TrayAction::ShowWindow]
+        );
+
+        push_visibility_action(&mut queue, TrayAction::HideWindow);
+        assert_eq!(
+            queue,
+            vec![TrayAction::ToggleAutostart, TrayAction::HideWindow]
+        );
+    }
 }

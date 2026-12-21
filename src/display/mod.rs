@@ -110,6 +110,21 @@ impl DisplayController {
         let _ = self.tx.send(WorkerCommand::Refresh);
     }
 
+    /// Returns a thread-safe callback that triggers a background monitor refresh directly,
+    /// allowing tray menu actions to refresh even while the UI window is hidden.
+    pub fn refresh_trigger(&self) -> impl Fn() + Send + Sync + 'static {
+        let shared = Arc::clone(&self.shared);
+        let tx = Mutex::new(self.tx.clone());
+        move || {
+            if let Ok(mut g) = shared.lock() {
+                g.scanning = true;
+            }
+            if let Ok(sender) = tx.lock() {
+                let _ = sender.send(WorkerCommand::Refresh);
+            }
+        }
+    }
+
     pub fn set_brightness(&self, id: &str, percent: u32) {
         let clamped = percent.min(100);
         let mut seq = 0u64;

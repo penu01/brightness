@@ -90,6 +90,7 @@ impl LumaApp {
             Arc::clone(&last_focus_hide),
             Arc::clone(&quit_requested),
             Arc::clone(&autostart),
+            controller.refresh_trigger(),
         )
         .ok();
 
@@ -168,6 +169,10 @@ impl LumaApp {
         self.window_visible.store(true, Ordering::SeqCst);
         self.shown_at = Instant::now();
         self.was_focused = false;
+        // Reset transient state in case a previous HideWindow was coalesced while hidden
+        self.show_settings = false;
+        self.pending_brightness.clear();
+        self.pending_contrast.clear();
         let height = self.compute_flyout_height(monitors);
         self.anchor_above_tray(ctx, height, true);
         crate::tray::win32_show_flyout(&self.window_title);
@@ -284,9 +289,6 @@ impl eframe::App for LumaApp {
                 }
                 TrayAction::HideWindow => {
                     self.hide_flyout(false);
-                }
-                TrayAction::Refresh => {
-                    self.controller.refresh();
                 }
                 TrayAction::ToggleAutostart => {
                     let current = self.autostart.load(Ordering::SeqCst);
