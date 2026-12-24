@@ -1,3 +1,4 @@
+use super::edid::{self, EnumeratedDisplay};
 use std::thread;
 use std::time::Duration;
 use windows::Win32::Devices::Display::{
@@ -19,7 +20,13 @@ const DDC_RETRY_DELAY: Duration = Duration::from_millis(45);
 #[derive(Debug, Clone, Copy)]
 pub struct DdcValue {
     pub percent: u32,
-    pub max_value: u32,
+    pub range: DdcRange,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum DdcRange {
+    Vcp { max: u32 },
+    HighLevel { min: u32, max: u32 },
 }
 
 struct PhysicalMonitorsGuard {
@@ -68,15 +75,15 @@ pub fn read_brightness(hmonitor_raw: isize) -> Result<DdcValue, String> {
 
 /// Sets monitor hardware brightness via DDC/CI (VCP 0x10) with retries and high-level fallback.
 pub fn write_brightness(
-    hmonitor_raw: isize,
+    target: &EnumeratedDisplay,
     percent: u32,
-    max_vcp_hint: Option<u32>,
+    range: DdcRange,
 ) -> Result<(), String> {
     write_vcp_or_hl(
-        hmonitor_raw,
+        target,
         VCP_LUMINANCE,
         percent,
-        max_vcp_hint,
+        range,
         |pm, min_b, cur_b, max_b| unsafe { GetMonitorBrightness(pm, min_b, cur_b, max_b) },
         |pm, val| unsafe { SetMonitorBrightness(pm, val) },
         "DDC/CI parlaklık yazma başarısız",
@@ -95,15 +102,15 @@ pub fn read_contrast(hmonitor_raw: isize) -> Result<DdcValue, String> {
 
 /// Sets monitor hardware contrast via DDC/CI (VCP 0x12) with retries and high-level fallback.
 pub fn write_contrast(
-    hmonitor_raw: isize,
+    target: &EnumeratedDisplay,
     percent: u32,
-    max_vcp_hint: Option<u32>,
+    range: DdcRange,
 ) -> Result<(), String> {
     write_vcp_or_hl(
-        hmonitor_raw,
+        target,
         VCP_CONTRAST,
         percent,
-        max_vcp_hint,
+        range,
         |pm, min_c, cur_c, max_c| unsafe { GetMonitorContrast(pm, min_c, cur_c, max_c) },
         |pm, val| unsafe { SetMonitorContrast(pm, val) },
         "DDC/CI kontrast yazma başarısız",
@@ -116,12 +123,6 @@ fn vcp_to_percent(current: u32, maximum: u32) -> Option<u32> {
     }
     let pct = ((current as f64 / maximum as f64) * 100.0).round() as u32;
     Some(pct.min(100))
-}
-
-fn percent_to_vcp(percent: u32, max_vcp_hint: Option<u32>) -> u32 {
-    let clamped = percent.min(100);
-    let max_val = max_vcp_hint.filter(|&m| m > 0).unwrap_or(100);
-    ((clamped as f64 / 100.0) * max_val as f64).round() as u32
 }
 
 fn range_to_percent(current: u32, min_v: u32, max_v: u32) -> Option<u32> {
@@ -140,6 +141,29 @@ fn percent_to_range(percent: u32, min_v: u32, max_v: u32) -> u32 {
     let clamped = percent.min(100);
     let span = max_v - min_v;
     min_v + ((clamped as f64 / 100.0) * span as f64).round() as u32
+}
+
+fn write_for_range(
+    range: DdcRange,
+    percent: u32,
+    set_vcp: impl FnOnce(u32) -> bool,
+    read_high_level_range: impl FnOnce() -> Option<(u32, u32)>,
+    set_high_level: impl FnOnce(u32) -> bool,
+) -> bool {
+    let (min, max) = match range {
+        DdcRange::HighLevel { min, max } => (min, max),
+        DdcRange::Vcp { max } => {
+            if set_vcp(percent_to_range(percent, 0, max)) {
+                return true;
+            }
+            // The high-level fallback can have different bounds.
+            let Some(bounds) = read_high_level_range() else {
+                return false;
+            };
+            bounds
+        }
+    };
+    min < max && set_high_level(percent_to_range(percent, min, max))
 }
 
 fn read_vcp_or_hl<F>(
@@ -167,7 +191,12 @@ where
             }
         };
 
-        for pm in &guard.monitors {
+        let [pm] = guard.monitors.as_slice() else {
+            return Err(
+                "Birden fazla fiziksel monitör aynı ekran kaynağını kullanıyor".to_string(),
+            );
+        };
+        {
             unsafe {
                 // 1. Low-level VCP feature
                 let mut current: u32 = 0;
@@ -183,7 +212,7 @@ where
                     if let Some(percent) = vcp_to_percent(current, maximum) {
                         return Ok(DdcValue {
                             percent,
-                            max_value: maximum,
+                            range: DdcRange::Vcp { max: maximum },
                         });
                     }
                 }
@@ -196,7 +225,10 @@ where
                     if let Some(percent) = range_to_percent(cur_v, min_v, max_v) {
                         return Ok(DdcValue {
                             percent,
-                            max_value: max_v,
+                            range: DdcRange::HighLevel {
+                                min: min_v,
+                                max: max_v,
+                            },
                         });
                     }
                 }
@@ -210,10 +242,10 @@ where
 }
 
 fn write_vcp_or_hl<FG, FS>(
-    hmonitor_raw: isize,
+    target: &EnumeratedDisplay,
     vcp_code: u8,
     percent: u32,
-    max_vcp_hint: Option<u32>,
+    range: DdcRange,
     hl_get: FG,
     hl_set: FS,
     err_msg: &str,
@@ -222,8 +254,11 @@ where
     FG: Fn(windows::Win32::Foundation::HANDLE, *mut u32, *mut u32, *mut u32) -> i32,
     FS: Fn(windows::Win32::Foundation::HANDLE, u32) -> i32,
 {
-    let hmonitor = HMONITOR(hmonitor_raw as *mut _);
-    let target_vcp = percent_to_vcp(percent, max_vcp_hint);
+    let hmonitor = HMONITOR(target.hmonitor_raw as *mut _);
+    let id = target
+        .target_id
+        .as_deref()
+        .ok_or_else(|| "Monitör kimliği doğrulanamadı".to_string())?;
 
     let mut last_err = String::new();
 
@@ -240,37 +275,31 @@ where
             }
         };
 
-        let mut any_ok = false;
-        for pm in &guard.monitors {
-            unsafe {
-                // 1. Low-level VCP feature (scaling unchanged: 0..=max_vcp)
-                if SetVCPFeature(pm.hPhysicalMonitor, vcp_code, target_vcp) != 0 {
-                    any_ok = true;
-                    continue;
-                }
-
-                // 2. Fallback to High-level API: query the monitor's own min..=max range
-                //    so non-zero minimums are preserved instead of sending out-of-range values
-                let mut min_v: u32 = 0;
-                let mut cur_v: u32 = 0;
-                let mut max_v: u32 = 0;
-                let hl_target = if hl_get(pm.hPhysicalMonitor, &mut min_v, &mut cur_v, &mut max_v)
-                    != 0
-                    && max_v > min_v
-                {
-                    percent_to_range(percent, min_v, max_v)
-                } else {
-                    target_vcp
-                };
-
-                if hl_set(pm.hPhysicalMonitor, hl_target) != 0 {
-                    any_ok = true;
-                }
-            }
+        let current = edid::resolve_target(id)?;
+        if current.hmonitor_raw != target.hmonitor_raw
+            || current.gdi_device_name != target.gdi_device_name
+        {
+            return Err("Monitör bağlantısı değişti — Yenile'ye basın".to_string());
         }
-
-        if any_ok {
-            return Ok(());
+        let [pm] = guard.monitors.as_slice() else {
+            return Err(
+                "Birden fazla fiziksel monitör aynı ekran kaynağını kullanıyor".to_string(),
+            );
+        };
+        unsafe {
+            if write_for_range(
+                range,
+                percent,
+                |value| SetVCPFeature(pm.hPhysicalMonitor, vcp_code, value) != 0,
+                || {
+                    let (mut min, mut current, mut max) = (0, 0, 0);
+                    (hl_get(pm.hPhysicalMonitor, &mut min, &mut current, &mut max) != 0)
+                        .then_some((min, max))
+                },
+                |value| hl_set(pm.hPhysicalMonitor, value) != 0,
+            ) {
+                return Ok(());
+            }
         }
 
         last_err = err_msg.to_string();
@@ -291,12 +320,31 @@ mod tests {
         assert_eq!(vcp_to_percent(300, 100), Some(100));
         assert_eq!(vcp_to_percent(50, 0), None);
 
-        assert_eq!(percent_to_vcp(0, Some(255)), 0);
-        assert_eq!(percent_to_vcp(50, Some(255)), 128);
-        assert_eq!(percent_to_vcp(100, Some(255)), 255);
-        assert_eq!(percent_to_vcp(150, Some(255)), 255);
-        assert_eq!(percent_to_vcp(50, None), 50);
-        assert_eq!(percent_to_vcp(50, Some(0)), 50);
+        assert_eq!(percent_to_range(0, 0, 255), 0);
+        assert_eq!(percent_to_range(50, 0, 255), 128);
+        assert_eq!(percent_to_range(100, 0, 255), 255);
+        assert_eq!(percent_to_range(150, 0, 255), 255);
+    }
+
+    #[test]
+    fn high_level_read_range_is_never_passed_to_vcp() {
+        assert!(write_for_range(
+            DdcRange::HighLevel { min: 20, max: 60 },
+            25,
+            |_| panic!("high-level ranges must bypass VCP"),
+            || panic!("high-level range already known"),
+            |value| value == 30,
+        ));
+        assert!(!write_for_range(
+            DdcRange::Vcp { max: 255 },
+            50,
+            |value| {
+                assert_eq!(value, 128);
+                false
+            },
+            || None,
+            |_| panic!("a failed high-level range query must prevent a write"),
+        ));
     }
 
     #[test]

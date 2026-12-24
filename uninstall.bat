@@ -8,8 +8,12 @@ echo ============================================
 echo.
 
 echo [1/4] Calisan LumaControl kapatiliyor...
-taskkill /F /IM LumaControl.exe >nul 2>&1
-taskkill /F /IM luma-control.exe >nul 2>&1
+call "%~dp0kill-luma.bat"
+if errorlevel 1 (
+    echo [HATA] Uygulama kapatilamadigi icin kaldirma durduruldu.
+    pause
+    exit /b 1
+)
 
 echo [2/4] Windows baslangic kaydi temizleniyor...
 reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v "LumaControl" /f >nul 2>&1
@@ -18,7 +22,12 @@ echo [3/4] Baslat Menusu kisayolu siliniyor...
 del /F /Q "%APPDATA%\Microsoft\Windows\Start Menu\Programs\LumaControl.lnk" >nul 2>&1
 
 echo [4/4] Kurulum klasoru siliniyor...
-rmdir /S /Q "%LOCALAPPDATA%\LumaControl" >nul 2>&1
+if exist "%LOCALAPPDATA%\LumaControl" rmdir /S /Q "%LOCALAPPDATA%\LumaControl"
+if exist "%LOCALAPPDATA%\LumaControl" (
+    echo [HATA] Kurulum klasoru silinemedi: %LOCALAPPDATA%\LumaControl
+    pause
+    exit /b 1
+)
 
 echo.
 echo LumaControl sistemden temizlendi.

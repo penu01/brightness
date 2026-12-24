@@ -8,46 +8,66 @@ mod ui;
 
 use crate::config::AppConfig;
 use crate::display::wmi::WmiBrightnessClient;
-use crate::display::{ddcci, gamma, probe_all_monitors, BackendKind};
-use crate::single_instance::SingleInstance;
+use crate::display::{gamma, probe_all_monitors, probe_with_diagnostics, BackendKind};
+use crate::single_instance::{NamedMutex, SingleInstance};
 use eframe::egui;
+use std::process::ExitCode;
+use windows::core::PCWSTR;
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
 const WINDOW_TITLE: &str = "LumaControl — Parlaklık Kontrolü";
 
-fn main() {
+fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-
-    // CLI mode for quick diagnostics or scripting
-    if args.iter().any(|a| {
-        matches!(
-            a.as_str(),
-            "--list" | "--set" | "--diagnose" | "--help" | "-h"
-        )
-    }) {
-        unsafe {
-            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    let start_minimized = match parse_command(&args) {
+        Ok(Command::Tray { minimized }) => minimized,
+        command => {
+            unsafe {
+                let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+            }
+            return match command.and_then(run_cli) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("HATA: {error}");
+                    ExitCode::FAILURE
+                }
+            };
         }
-        run_cli(&args);
-        return;
-    }
+    };
 
     // Prevent duplicate instances & ghost tray icons; a second launch opens the existing flyout
     let instance = match SingleInstance::acquire() {
-        Some(g) => g,
-        None => {
-            single_instance::signal_existing_instance();
-            return;
+        Ok(Some(g)) => g,
+        Ok(None) => {
+            if let Err(e) = single_instance::signal_existing_instance() {
+                show_error_dialog(&format!(
+                    "LumaControl zaten çalışıyor ancak mevcut pencereye ulaşılamadı: {e}"
+                ));
+                return ExitCode::FAILURE;
+            }
+            return ExitCode::SUCCESS;
+        }
+        Err(e) => {
+            show_error_dialog(&format!("LumaControl başlatılamadı: {e}"));
+            return ExitCode::FAILURE;
         }
     };
     let show_listener = instance.show_listener_starter();
 
-    let start_minimized = args.iter().any(|a| a == "--minimized");
+    let _display_writer = match acquire_display_writer() {
+        Ok(guard) => guard,
+        Err(error) => {
+            show_error_dialog(&error);
+            return ExitCode::FAILURE;
+        }
+    };
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(WINDOW_TITLE)
             .with_inner_size([ui::FLYOUT_WIDTH, 210.0])
+            .with_visible(!start_minimized)
             .with_decorations(false)
             .with_taskbar(false)
             .with_always_on_top()
@@ -58,7 +78,7 @@ fn main() {
         ..Default::default()
     };
 
-    let _ = eframe::run_native(
+    if let Err(e) = eframe::run_native(
         "LumaControl",
         native_options,
         Box::new(move |cc| {
@@ -69,13 +89,76 @@ fn main() {
                 show_listener,
             )))
         }),
-    );
+    ) {
+        show_error_dialog(&format!("LumaControl penceresi başlatılamadı: {e}"));
+        return ExitCode::FAILURE;
+    }
 
-    drop(instance);
+    ExitCode::SUCCESS
 }
 
-fn run_cli(args: &[String]) {
-    if args.iter().any(|a| a == "--help" || a == "-h") {
+fn show_error_dialog(message: &str) {
+    let message: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+    let title: Vec<u16> = "LumaControl"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(message.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Command<'a> {
+    Tray {
+        minimized: bool,
+    },
+    Help,
+    List,
+    Diagnose,
+    Set {
+        monitor: Option<&'a str>,
+        percent: u32,
+    },
+}
+
+fn parse_command(args: &[String]) -> Result<Command<'_>, String> {
+    let usage = "Kullanım: LumaControl [--minimized | --list | --diagnose | --set [monitör_adı] <0-100> | --help]";
+    let (monitor, percent) = match args {
+        [] => return Ok(Command::Tray { minimized: false }),
+        [arg] if arg == "--minimized" => return Ok(Command::Tray { minimized: true }),
+        [arg] if arg == "--help" || arg == "-h" => return Ok(Command::Help),
+        [arg] if arg == "--list" => return Ok(Command::List),
+        [arg] if arg == "--diagnose" => return Ok(Command::Diagnose),
+        [arg, percent] if arg == "--set" => (None, percent),
+        [arg, monitor, percent]
+            if arg == "--set" && !monitor.trim().is_empty() && !monitor.starts_with("--") =>
+        {
+            (Some(monitor.as_str()), percent)
+        }
+        _ => return Err(usage.to_string()),
+    };
+    let percent = percent
+        .parse::<u32>()
+        .ok()
+        .filter(|value| *value <= 100)
+        .ok_or_else(|| format!("Geçersiz parlaklık değeri: {percent} (0–100)"))?;
+    Ok(Command::Set { monitor, percent })
+}
+
+fn acquire_display_writer() -> Result<NamedMutex, String> {
+    NamedMutex::try_display_writer()
+        .map_err(|e| format!("Ekran yazma kilidi açılamadı: {e}"))?
+        .ok_or_else(|| "Ekran denetimi başka bir LumaControl işlemi tarafından kullanılıyor. Sistem tepsisindeki uygulamayı kapatın veya diğer komutun tamamlanmasını bekleyin.".to_string())
+}
+
+fn run_cli(command: Command<'_>) -> Result<(), String> {
+    if command == Command::Help {
         println!("LumaControl — Windows Parlaklık ve Kontrast Kontrolü (WMI + DDC/CI)");
         println!("Kullanım:");
         println!("  LumaControl                 Arayüzü ve sistem tepsisini başlat");
@@ -84,17 +167,33 @@ fn run_cli(args: &[String]) {
         println!("  LumaControl --diagnose      Detaylı WMI & DDC/CI tanılama çalıştır");
         println!("  LumaControl --set <0-100>   Tüm erişilebilir ekranların parlaklığını ayarla");
         println!("  LumaControl --set <ad> <0-100>  Belirli monitörün parlaklığını ayarla");
-        return;
+        println!("  --set kullanmadan önce sistem tepsisindeki uygulamayı kapatın.");
+        return Ok(());
     }
 
+    let _display_writer = if matches!(command, Command::Set { .. }) {
+        Some(acquire_display_writer()?)
+    } else {
+        None
+    };
     let config = AppConfig::load();
-    let wmi_client = WmiBrightnessClient::connect().ok();
-    let monitors = probe_all_monitors(wmi_client.as_ref(), &config);
+    let wmi_client = WmiBrightnessClient::connect();
+    let monitors = if command == Command::Diagnose {
+        match &wmi_client {
+            Ok(_) => println!("WMI ROOT\\WMI bağlantısı: OK"),
+            Err(error) => println!("WMI ROOT\\WMI bağlantısı: {error}"),
+        }
+        probe_with_diagnostics(wmi_client.as_ref().ok(), &config, |device, detail| {
+            println!("  {device} | {detail}")
+        })
+    } else {
+        probe_all_monitors(wmi_client.as_ref().ok(), &config)
+    };
 
-    if args.iter().any(|a| a == "--list" || a == "--diagnose") {
+    if matches!(command, Command::List | Command::Diagnose) {
         if monitors.is_empty() {
             println!("Hiçbir aktif ekran bulunamadı.");
-            return;
+            return Ok(());
         }
         println!("Algılanan ekranlar ({}):", monitors.len());
         for (idx, m) in monitors.iter().enumerate() {
@@ -106,7 +205,7 @@ fn run_cli(args: &[String]) {
                 "  [{}] {} ({}) | {} | {} | Parlaklık: {}%{}{}",
                 idx + 1,
                 m.friendly_name,
-                m.id,
+                m.gdi_device_name,
                 m.connection_type,
                 m.backend.label(),
                 m.brightness,
@@ -117,63 +216,100 @@ fn run_cli(args: &[String]) {
                 println!("      Uyarı: {note}");
             }
         }
-        return;
+        return Ok(());
     }
 
-    if let Some(pos) = args.iter().position(|a| a == "--set") {
-        let rest = &args[pos + 1..];
-        if rest.len() == 1 {
-            let Ok(val) = rest[0].parse::<u32>() else {
-                eprintln!("Geçersiz parlaklık değeri: {}", rest[0]);
-                return;
-            };
-            let val = val.min(100);
-            for m in &monitors {
-                let res = apply_sync(m, wmi_client.as_ref(), val);
-                match res {
-                    Ok(()) => println!("OK: {} -> {}%", m.friendly_name, val),
-                    Err(e) => eprintln!("HATA: {} -> {e}", m.friendly_name),
-                }
+    let Command::Set { monitor, percent } = command else {
+        return Err("Geçersiz komut".to_string());
+    };
+    let query = monitor.map(str::to_lowercase);
+    let (mut matched, mut failed) = (0, 0);
+    for m in monitors.iter().filter(|m| {
+        query.as_ref().is_none_or(|query| {
+            [&m.friendly_name, &m.id, &m.gdi_device_name]
+                .iter()
+                .any(|name| name.to_lowercase().contains(query))
+        })
+    }) {
+        matched += 1;
+        match apply_sync(m, wmi_client.as_ref().ok(), percent) {
+            Ok(applied) => println!("OK: {} -> {applied}%", m.friendly_name),
+            Err(error) => {
+                failed += 1;
+                eprintln!("HATA: {} -> {error}", m.friendly_name);
             }
-        } else if rest.len() >= 2 {
-            let query = rest[0].to_lowercase();
-            let Ok(val) = rest[1].parse::<u32>() else {
-                eprintln!("Geçersiz parlaklık değeri: {}", rest[1]);
-                return;
-            };
-            let val = val.min(100);
-            let mut matched = false;
-            for m in &monitors {
-                if m.friendly_name.to_lowercase().contains(&query)
-                    || m.id.to_lowercase().contains(&query)
-                {
-                    matched = true;
-                    match apply_sync(m, wmi_client.as_ref(), val) {
-                        Ok(()) => println!("OK: {} -> {}%", m.friendly_name, val),
-                        Err(e) => eprintln!("HATA: {} -> {e}", m.friendly_name),
-                    }
-                }
-            }
-            if !matched {
-                eprintln!("'{}' ile eşleşen monitör bulunamadı.", rest[0]);
-            }
-        } else {
-            eprintln!("Kullanım: LumaControl --set [monitör_adı] <0-100>");
         }
     }
+    if matched == 0 {
+        return Err(match monitor {
+            Some(name) => format!("'{name}' ile eşleşen monitör bulunamadı."),
+            None => "Hiçbir aktif ekran bulunamadı.".to_string(),
+        });
+    }
+    if failed > 0 {
+        return Err(format!(
+            "{matched} monitörün {failed} tanesinde parlaklık ayarlanamadı."
+        ));
+    }
+    Ok(())
 }
 
 fn apply_sync(
     m: &display::MonitorState,
     wmi_client: Option<&WmiBrightnessClient>,
     val: u32,
-) -> Result<(), String> {
+) -> Result<u32, String> {
     match m.backend {
-        BackendKind::Wmi => wmi_client
-            .ok_or_else(|| "WMI bağlantısı yok".to_string())?
-            .set_brightness(val),
-        BackendKind::DdcCi => ddcci::write_brightness(m.hmonitor_raw, val, m.max_vcp),
-        BackendKind::SoftwareGamma => gamma::set_software_brightness(&m.id, val),
+        BackendKind::Wmi => {
+            let client = wmi_client.ok_or_else(|| "WMI bağlantısı yok".to_string())?;
+            client.complete_brightness(client.request_brightness(&m.id, val, Default::default())?)
+        }
+        BackendKind::DdcCi => m.write_ddc_brightness(val).map(|()| val),
+        BackendKind::SoftwareGamma => {
+            gamma::set_software_brightness(&m.id, val, m.software_boost).map(|()| val)
+        }
         BackendKind::Unavailable => Err("Donanım parlaklık desteği yanıt vermiyor".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_named_and_all_monitor_sets() {
+        let named = ["--set", "Monitor", "0"].map(str::to_owned);
+        assert_eq!(
+            parse_command(&named),
+            Ok(Command::Set {
+                monitor: Some("Monitor"),
+                percent: 0
+            })
+        );
+        let all = ["--set", "100"].map(str::to_owned);
+        assert_eq!(
+            parse_command(&all),
+            Ok(Command::Set {
+                monitor: None,
+                percent: 100
+            })
+        );
+        assert_eq!(parse_command(&["--diagnose".into()]), Ok(Command::Diagnose));
+    }
+
+    #[test]
+    fn cli_rejects_invalid_writes_before_monitor_probe() {
+        for args in [
+            &["--set"][..],
+            &["--set", "101"],
+            &["--set", "-1"],
+            &["--set", "Monitor", "50", "extra"],
+            &["--set", "--list", "50"],
+            &["--set", "", "50"],
+        ] {
+            assert!(
+                parse_command(&args.iter().map(|arg| (*arg).into()).collect::<Vec<_>>()).is_err()
+            );
+        }
     }
 }

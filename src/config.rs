@@ -2,8 +2,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::core::PCWSTR;
+use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
@@ -47,15 +49,21 @@ pub struct AppConfig {
     /// When true, brightness & contrast changes are only sent to displays when the user releases the slider
     #[serde(default)]
     pub apply_on_release: bool,
-    /// Per-monitor software dimming override (keyed by GDI device name)
+    /// Per-monitor software dimming override (keyed by Windows monitor device path)
     #[serde(default)]
     pub software_dimming_monitors: HashMap<String, bool>,
     /// Last known software brightness values (0..=100)
     #[serde(default)]
     pub software_brightness: HashMap<String, u32>,
+    /// Per-monitor experimental software brightness boost level (0 = off, 1..=100 visual lift)
+    #[serde(default)]
+    pub software_boost: HashMap<String, u32>,
     /// Per-monitor custom brightness min/max limits (default 0..=100)
     #[serde(default)]
     pub monitor_limits: HashMap<String, BrightnessRange>,
+    /// Per-monitor custom contrast min/max limits (default 0..=100)
+    #[serde(default)]
+    pub contrast_limits: HashMap<String, BrightnessRange>,
 }
 
 impl AppConfig {
@@ -77,7 +85,39 @@ impl AppConfig {
         r
     }
 
-    fn config_path() -> Option<PathBuf> {
+    pub fn contrast_range_for(&self, id: &str) -> BrightnessRange {
+        self.contrast_limits
+            .get(id)
+            .copied()
+            .map(|r| BrightnessRange::sanitized(r.min, r.max))
+            .unwrap_or_default()
+    }
+
+    pub fn set_contrast_range_for(&mut self, id: &str, min: u32, max: u32) -> BrightnessRange {
+        let r = BrightnessRange::sanitized(min, max);
+        if r.is_custom() {
+            self.contrast_limits.insert(id.to_string(), r);
+        } else {
+            self.contrast_limits.remove(id);
+        }
+        r
+    }
+
+    pub fn boost_for(&self, id: &str) -> u32 {
+        self.software_boost.get(id).copied().unwrap_or(0).min(100)
+    }
+
+    pub fn set_boost_for(&mut self, id: &str, level: u32) -> u32 {
+        let clamped = level.min(100);
+        if clamped > 0 {
+            self.software_boost.insert(id.to_string(), clamped);
+        } else {
+            self.software_boost.remove(id);
+        }
+        clamped
+    }
+
+    pub(crate) fn config_path() -> Option<PathBuf> {
         let appdata = std::env::var_os("APPDATA")?;
         Some(
             PathBuf::from(appdata)
@@ -158,6 +198,11 @@ impl ConfigStore {
     }
 
     pub fn flush_save(&self) {
+        // Serialize the snapshot with its write so a late writer always sees newer edits.
+        let _io = self
+            .io_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let to_save = {
             let guard = match self.inner.lock() {
                 Ok(g) => g,
@@ -170,35 +215,13 @@ impl ConfigStore {
             }
         };
         if let Some(cfg) = to_save {
-            let _io = match self.io_lock.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
             cfg.save();
         }
     }
 
     pub fn update<R>(&self, f: impl FnOnce(&mut AppConfig) -> R) -> R {
-        let (r, to_save) = {
-            let mut guard = match self.inner.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            let r = f(&mut guard.cfg);
-            let to_save = if guard.persist {
-                Some(guard.cfg.clone())
-            } else {
-                None
-            };
-            (r, to_save)
-        };
-        if let Some(cfg) = to_save {
-            let _io = match self.io_lock.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            cfg.save();
-        }
+        let r = self.update_in_memory(f);
+        self.flush_save();
         r
     }
 
@@ -211,6 +234,10 @@ impl ConfigStore {
 
     pub fn range_for(&self, id: &str) -> BrightnessRange {
         self.read(|c| c.range_for(id))
+    }
+
+    pub fn contrast_range_for(&self, id: &str) -> BrightnessRange {
+        self.read(|c| c.contrast_range_for(id))
     }
 
     pub fn sync_enabled(&self) -> bool {
@@ -282,8 +309,14 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
                     .map_err(|e| format!("Başlangıç kaydı yazılamadı: {e}"))
             }
             None => {
-                let _ = RegDeleteValueW(hkey, PCWSTR(value_name.as_ptr()));
-                Ok(())
+                let status = RegDeleteValueW(hkey, PCWSTR(value_name.as_ptr()));
+                if status == ERROR_FILE_NOT_FOUND {
+                    Ok(())
+                } else {
+                    status
+                        .ok()
+                        .map_err(|e| format!("Başlangıç kaydı silinemedi: {e}"))
+                }
             }
         };
 
@@ -292,9 +325,48 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
     }
 }
 
+pub fn change_autostart(
+    state: &AtomicBool,
+    enabled: bool,
+    sync_checkmark: impl FnOnce(bool),
+) -> Result<(), String> {
+    finish_autostart_change(
+        state,
+        enabled,
+        set_autostart_enabled(enabled),
+        sync_checkmark,
+    )
+}
+
+fn finish_autostart_change(
+    state: &AtomicBool,
+    enabled: bool,
+    result: Result<(), String>,
+    sync_checkmark: impl FnOnce(bool),
+) -> Result<(), String> {
+    if result.is_ok() {
+        state.store(enabled, Ordering::SeqCst);
+    }
+    sync_checkmark(state.load(Ordering::SeqCst));
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autostart_failure_restores_the_previous_checkmark() {
+        let state = AtomicBool::new(true);
+        let result =
+            finish_autostart_change(&state, false, Err("access denied".into()), |checked| {
+                assert!(checked);
+            });
+        assert_eq!(result, Err("access denied".into()));
+        assert!(state.load(Ordering::SeqCst));
+        finish_autostart_change(&state, false, Ok(()), |checked| assert!(!checked)).unwrap();
+        assert!(!state.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn range_is_always_valid() {
@@ -324,7 +396,60 @@ mod tests {
     #[test]
     fn old_config_without_new_fields_still_loads() {
         let c: AppConfig = serde_json::from_str(r#"{"sync_enabled":true}"#).unwrap();
-        assert!(c.sync_enabled && !c.apply_on_release && c.monitor_limits.is_empty());
+        assert!(
+            c.sync_enabled
+                && !c.apply_on_release
+                && c.monitor_limits.is_empty()
+                && c.contrast_limits.is_empty()
+                && c.software_boost.is_empty()
+        );
+    }
+
+    #[test]
+    fn software_boost_defaults_to_zero_clamps_and_clears_on_disable() {
+        let mut c = AppConfig::default();
+        assert_eq!(c.boost_for("M1"), 0);
+        assert_eq!(c.set_boost_for("M1", 45), 45);
+        assert_eq!(c.boost_for("M1"), 45);
+        assert_eq!(c.set_boost_for("M1", 250), 100);
+        assert_eq!(c.boost_for("M1"), 100);
+        assert_eq!(c.set_boost_for("M1", 0), 0);
+        assert!(c.software_boost.is_empty());
+    }
+
+    #[test]
+    fn contrast_limits_set_reset_and_sanitize() {
+        let mut c = AppConfig::default();
+        assert_eq!(c.contrast_range_for("A"), BrightnessRange::default());
+
+        let saved = c.set_contrast_range_for("A", 15, 85);
+        assert_eq!(saved, BrightnessRange { min: 15, max: 85 });
+        assert_eq!(
+            c.contrast_range_for("A"),
+            BrightnessRange { min: 15, max: 85 }
+        );
+        assert_eq!(c.contrast_range_for("A").clamp(5), 15);
+        assert_eq!(c.contrast_range_for("A").clamp(95), 85);
+
+        // Resetting back to default 0..=100 removes the entry from the map
+        c.set_contrast_range_for("A", 0, 100);
+        assert!(c.contrast_limits.is_empty());
+
+        // Invalid stored limits are sanitized on read
+        c.contrast_limits
+            .insert("B".into(), BrightnessRange { min: 90, max: 10 });
+        let r = c.contrast_range_for("B");
+        assert!(r.min < r.max && r.max <= 100);
+
+        // ConfigStore exposes contrast_range_for cleanly
+        let store = ConfigStore::new_ephemeral(c);
+        store.update(|cfg| {
+            cfg.set_contrast_range_for("C", 20, 70);
+        });
+        assert_eq!(
+            store.contrast_range_for("C"),
+            BrightnessRange { min: 20, max: 70 }
+        );
     }
 
     #[test]

@@ -1,27 +1,36 @@
 use crate::config;
 use eframe::egui;
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindow, PostMessageW,
-    SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOZORDER,
-    SW_SHOW, WM_CLOSE,
+    EnumWindows, GetCursorPos, GetWindowTextW, GetWindowThreadProcessId, IsWindow, PostMessageW,
+    SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, HWND_TOPMOST, SWP_NOACTIVATE,
+    SWP_NOZORDER, SW_SHOW, SW_SHOWNOACTIVATE, WM_CLOSE,
 };
 
 static FLYOUT_HWND: AtomicIsize = AtomicIsize::new(0);
 
+type EventHandler<T> = Rc<dyn Fn(T)>;
+thread_local! {
+    static TRAY_HANDLER: RefCell<Option<EventHandler<TrayIconEvent>>> = const { RefCell::new(None) };
+    static MENU_HANDLER: RefCell<Option<EventHandler<MenuEvent>>> = const { RefCell::new(None) };
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayAction {
+    RegistrationChanged(bool),
     ShowWindow,
     HideWindow,
-    ToggleAutostart,
+    AutostartResult(Result<(), String>),
     Quit,
 }
 
@@ -30,6 +39,14 @@ pub struct AppTray {
     autostart_item: CheckMenuItem,
     pending_actions: Arc<Mutex<Vec<TrayAction>>>,
 }
+
+#[derive(Clone, Copy)]
+pub struct FocusHideMarker {
+    pub(crate) hidden_at: Instant,
+    pub(crate) cursor: Option<(i32, i32)>,
+}
+
+pub type SharedFocusHide = Arc<Mutex<Option<FocusHideMarker>>>;
 
 fn is_own_window(hwnd: HWND, expected_pid: u32) -> bool {
     if hwnd.is_invalid() {
@@ -74,7 +91,7 @@ unsafe extern "system" fn enum_own_window_proc(hwnd: HWND, lparam: LPARAM) -> BO
 
 /// Resolves the flyout's `HWND` by matching both our own process ID and window title,
 /// caching the verified handle to avoid matching unrelated windows via title-only `FindWindowW`.
-fn find_flyout_hwnd(window_title: &str) -> Option<HWND> {
+pub(crate) fn find_flyout_hwnd(window_title: &str) -> Option<HWND> {
     let pid = std::process::id();
     let cached = FLYOUT_HWND.load(Ordering::Acquire);
     if cached != 0 {
@@ -108,6 +125,16 @@ fn find_flyout_hwnd(window_title: &str) -> Option<HWND> {
 fn push_visibility_action(queue: &mut Vec<TrayAction>, action: TrayAction) {
     queue.retain(|a| !matches!(a, TrayAction::ShowWindow | TrayAction::HideWindow));
     queue.push(action);
+}
+
+fn should_suppress_focus_click(
+    marker: FocusHideMarker,
+    clicked_at: Instant,
+    click_cursor: Option<(i32, i32)>,
+) -> bool {
+    clicked_at.saturating_duration_since(marker.hidden_at) < Duration::from_millis(300)
+        && marker.cursor.is_some()
+        && marker.cursor == click_cursor
 }
 
 pub fn win32_apply_win11_corners(window_title: &str) {
@@ -162,16 +189,37 @@ pub fn win32_close_flyout(window_title: &str) {
     }
 }
 
+pub fn cursor_position() -> Option<(i32, i32)> {
+    let mut point = POINT::default();
+    unsafe { GetCursorPos(&mut point).ok()? };
+    Some((point.x, point.y))
+}
+
 impl AppTray {
     pub fn create(
         window_title: String,
         ctx: egui::Context,
         window_visible: Arc<AtomicBool>,
-        last_focus_hide: Arc<Mutex<Option<Instant>>>,
+        last_focus_hide: SharedFocusHide,
         quit_requested: Arc<AtomicBool>,
         autostart_enabled: Arc<AtomicBool>,
         on_refresh: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, String> {
+        // The libraries install handlers once. Keep only stateless dispatchers
+        // there, and release app-owned callbacks when the Windows tray is dropped.
+        static INSTALL_DISPATCHERS: Once = Once::new();
+        INSTALL_DISPATCHERS.call_once(|| {
+            TrayIconEvent::set_event_handler(Some(|event| {
+                if let Some(handler) = TRAY_HANDLER.with(|slot| slot.borrow().clone()) {
+                    handler(event);
+                }
+            }));
+            MenuEvent::set_event_handler(Some(Arc::new(|event| {
+                if let Some(handler) = MENU_HANDLER.with(|slot| slot.borrow().clone()) {
+                    handler(event);
+                }
+            })));
+        });
         let icon = build_sun_icon()?;
 
         let item_toggle = MenuItem::new("Parlaklık Panelini Aç / Gizle", true, None);
@@ -199,6 +247,7 @@ impl AppTray {
 
         let tray_icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
             .with_tooltip("Parlaklık Kontrolü (LumaControl)")
             .with_icon(icon)
             .build()
@@ -211,12 +260,11 @@ impl AppTray {
                               queue: &Arc<Mutex<Vec<TrayAction>>>,
                               ctx_cb: &egui::Context,
                               vis_cb: &Arc<AtomicBool>,
-                              hide_ts: &Arc<Mutex<Option<Instant>>>| {
-            // If window was just auto-hidden by clicking the tray icon itself (<300ms ago), keep it hidden
+                              hide_ts: &SharedFocusHide| {
+            // Suppress only the tray callback belonging to the click that caused focus-loss hiding.
             if let Ok(mut guard) = hide_ts.lock() {
-                if let Some(t) = *guard {
-                    if t.elapsed() < Duration::from_millis(300) {
-                        *guard = None;
+                if let Some(marker) = guard.take() {
+                    if should_suppress_focus_click(marker, Instant::now(), cursor_position()) {
                         return;
                     }
                 }
@@ -246,17 +294,42 @@ impl AppTray {
             let vis_cb = Arc::clone(&window_visible);
             let hide_ts = Arc::clone(&last_focus_hide);
             let title = window_title.clone();
+            let icon_id = tray_icon.id().clone();
 
-            TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
-                if let TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    ..
-                } = event
-                {
-                    trigger_toggle(&title, &queue, &ctx_cb, &vis_cb, &hide_ts);
-                }
-            }));
+            TRAY_HANDLER.with(|slot| {
+                slot.replace(Some(Rc::new(move |event| {
+                    if let TrayIconEvent::RegistrationChanged { id, registered } = &event {
+                        if id == &icon_id {
+                            if let Ok(mut q) = queue.lock() {
+                                q.retain(|action| {
+                                    !matches!(action, TrayAction::RegistrationChanged(_))
+                                });
+                                q.push(TrayAction::RegistrationChanged(*registered));
+                            }
+                            if !registered {
+                                if let Some(hwnd) = find_flyout_hwnd(&title) {
+                                    unsafe {
+                                        let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+                                    }
+                                }
+                            }
+                            ctx_cb.request_repaint();
+                        }
+                        return;
+                    }
+                    if let TrayIconEvent::Click {
+                        id,
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        if id == icon_id {
+                            trigger_toggle(&title, &queue, &ctx_cb, &vis_cb, &hide_ts);
+                        }
+                    }
+                })))
+            });
         }
 
         // Right-click menu handler
@@ -267,42 +340,44 @@ impl AppTray {
             let hide_ts = Arc::clone(&last_focus_hide);
             let quit_cb = Arc::clone(&quit_requested);
             let auto_cb = Arc::clone(&autostart_enabled);
+            let auto_item = item_autostart.clone();
             let title = window_title;
 
-            MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
-                if event.id == id_toggle {
-                    trigger_toggle(&title, &queue, &ctx_cb, &vis_cb, &hide_ts);
-                } else if event.id == id_refresh {
-                    // Trigger the background worker directly so Refresh works even while hidden
-                    // without waking the paused UI loop or double-refreshing on next open.
-                    on_refresh();
-                    if vis_cb.load(Ordering::SeqCst) {
-                        ctx_cb.request_repaint();
-                    }
-                } else if event.id == id_autostart {
-                    if vis_cb.load(Ordering::SeqCst) {
+            MENU_HANDLER.with(|slot| {
+                slot.replace(Some(Rc::new(move |event: MenuEvent| {
+                    if event.id == id_toggle {
+                        trigger_toggle(&title, &queue, &ctx_cb, &vis_cb, &hide_ts);
+                    } else if event.id == id_refresh {
+                        // Trigger the background worker directly so Refresh works even while hidden
+                        // without waking the paused UI loop or double-refreshing on next open.
+                        on_refresh();
+                        if vis_cb.load(Ordering::SeqCst) {
+                            ctx_cb.request_repaint();
+                        }
+                    } else if event.id == id_autostart {
+                        let enabled = !auto_cb.load(Ordering::SeqCst);
+                        let result = config::change_autostart(&auto_cb, enabled, |checked| {
+                            auto_item.set_checked(checked);
+                        });
                         if let Ok(mut q) = queue.lock() {
-                            q.push(TrayAction::ToggleAutostart);
+                            q.retain(|action| !matches!(action, TrayAction::AutostartResult(_)));
+                            q.push(TrayAction::AutostartResult(result));
                         }
+                        if vis_cb.load(Ordering::SeqCst) {
+                            ctx_cb.request_repaint();
+                        }
+                    } else if event.id == id_quit {
+                        quit_cb.store(true, Ordering::SeqCst);
+                        if let Ok(mut q) = queue.lock() {
+                            q.push(TrayAction::Quit);
+                        }
+                        // Post real Win32 WM_CLOSE — works immediately even when the HWND is hidden!
+                        win32_show_flyout(&title);
+                        win32_close_flyout(&title);
                         ctx_cb.request_repaint();
-                    } else {
-                        // Apply immediately while hidden without scheduling a hidden-window repaint
-                        let next = !auto_cb.load(Ordering::SeqCst);
-                        if config::set_autostart_enabled(next).is_ok() {
-                            auto_cb.store(next, Ordering::SeqCst);
-                        }
                     }
-                } else if event.id == id_quit {
-                    quit_cb.store(true, Ordering::SeqCst);
-                    if let Ok(mut q) = queue.lock() {
-                        q.push(TrayAction::Quit);
-                    }
-                    // Post real Win32 WM_CLOSE — works immediately even when the HWND is hidden!
-                    win32_show_flyout(&title);
-                    win32_close_flyout(&title);
-                    ctx_cb.request_repaint();
-                }
-            }));
+                })))
+            });
         }
 
         Ok(Self {
@@ -312,8 +387,15 @@ impl AppTray {
         })
     }
 
-    pub fn is_autostart_checked(&self) -> bool {
-        self.autostart_item.is_checked()
+    pub fn icon_rect(&self) -> Option<RECT> {
+        let rect = self._tray_icon.rect()?;
+        let (left, top) = (rect.position.x as i32, rect.position.y as i32);
+        Some(RECT {
+            left,
+            top,
+            right: left + rect.size.width as i32,
+            bottom: top + rect.size.height as i32,
+        })
     }
 
     pub fn set_autostart_checked(&self, checked: bool) {
@@ -331,12 +413,43 @@ impl AppTray {
 
 impl Drop for AppTray {
     fn drop(&mut self) {
-        TrayIconEvent::set_event_handler(Option::<fn(TrayIconEvent)>::None);
-        MenuEvent::set_event_handler(Option::<fn(MenuEvent)>::None);
+        clear_event_handlers();
     }
 }
 
-/// Crisp 32x32 white/light-silver sun icon designed to match Windows 11 system tray icons.
+fn clear_event_handlers() {
+    TRAY_HANDLER.with(|slot| slot.take());
+    MENU_HANDLER.with(|slot| slot.take());
+}
+
+fn sun_shape_alpha(dx: f32, dy: f32) -> f32 {
+    let dist = (dx * dx + dy * dy).sqrt();
+    let angle = dy.atan2(dx);
+    let mut alpha = 0.0f32;
+
+    if (4.2..=6.6).contains(&dist) {
+        let outer = ((6.8 - dist) / 0.6).clamp(0.0, 1.0);
+        let inner = ((dist - 4.0) / 0.6).clamp(0.0, 1.0);
+        alpha = alpha.max(outer * inner);
+    }
+
+    if (9.2..=13.8).contains(&dist) {
+        let sector = (angle * 4.0 / std::f32::consts::PI).round();
+        let ray_angle = sector * std::f32::consts::PI / 4.0;
+        let ang_diff = (angle - ray_angle).abs();
+        let perp = dist * ang_diff;
+        if perp <= 1.15 {
+            let edge = ((1.35 - perp) / 0.45).clamp(0.0, 1.0);
+            let tip = ((14.2 - dist) / 0.9).clamp(0.0, 1.0);
+            let inner = ((dist - 8.9) / 0.8).clamp(0.0, 1.0);
+            alpha = alpha.max(edge * tip * inner);
+        }
+    }
+
+    alpha
+}
+
+/// Crisp sun silhouette with a subtle dark edge for contrast on light taskbars.
 fn build_sun_icon() -> Result<Icon, String> {
     const SIZE: usize = 32;
     let mut rgba = vec![0u8; SIZE * SIZE * 4];
@@ -344,31 +457,20 @@ fn build_sun_icon() -> Result<Icon, String> {
 
     for y in 0..SIZE {
         for x in 0..SIZE {
-            let dx = x as f32 - center;
-            let dy = y as f32 - center;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let angle = dy.atan2(dx);
-
-            let mut alpha = 0.0f32;
-            if (4.2..=6.6).contains(&dist) {
-                let outer = ((6.8 - dist) / 0.6).clamp(0.0, 1.0);
-                let inner = ((dist - 4.0) / 0.6).clamp(0.0, 1.0);
-                alpha = alpha.max(outer * inner);
+            let shadow_alpha = sun_shape_alpha(x as f32 - center - 1.0, y as f32 - center - 1.0);
+            if shadow_alpha > 0.01 {
+                let idx = (y * SIZE + x) * 4;
+                rgba[idx] = 38;
+                rgba[idx + 1] = 38;
+                rgba[idx + 2] = 42;
+                rgba[idx + 3] = (shadow_alpha * 255.0).round() as u8;
             }
+        }
+    }
 
-            if (9.2..=13.8).contains(&dist) {
-                let sector = (angle * 4.0 / std::f32::consts::PI).round();
-                let ray_angle = sector * std::f32::consts::PI / 4.0;
-                let ang_diff = (angle - ray_angle).abs();
-                let perp = dist * ang_diff;
-                if perp <= 1.15 {
-                    let edge = ((1.35 - perp) / 0.45).clamp(0.0, 1.0);
-                    let tip = ((14.2 - dist) / 0.9).clamp(0.0, 1.0);
-                    let inner = ((dist - 8.9) / 0.8).clamp(0.0, 1.0);
-                    alpha = alpha.max(edge * tip * inner);
-                }
-            }
-
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let alpha = sun_shape_alpha(x as f32 - center, y as f32 - center);
             if alpha > 0.01 {
                 let idx = (y * SIZE + x) * 4;
                 rgba[idx] = 244;
@@ -387,24 +489,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn teardown_releases_tray_callback_captures() {
+        let context = Rc::new(());
+        let icon_context = Rc::clone(&context);
+        let menu_context = Rc::clone(&context);
+        TRAY_HANDLER.with(|slot| slot.replace(Some(Rc::new(move |_| {
+            let _ = &icon_context;
+        }))));
+        MENU_HANDLER.with(|slot| slot.replace(Some(Rc::new(move |_| {
+            let _ = &menu_context;
+        }))));
+        assert_eq!(Rc::strong_count(&context), 3);
+        clear_event_handlers();
+        assert_eq!(Rc::strong_count(&context), 1);
+    }
+
+    #[test]
+    fn focus_click_suppression_matches_only_the_same_recent_click() {
+        let hidden_at = Instant::now();
+        let cursor = Some((120, 840));
+        assert!(should_suppress_focus_click(
+            FocusHideMarker { hidden_at, cursor },
+            hidden_at + Duration::from_millis(100),
+            cursor,
+        ));
+        assert!(!should_suppress_focus_click(
+            FocusHideMarker { hidden_at, cursor },
+            hidden_at + Duration::from_millis(100),
+            Some((400, 500)),
+        ));
+        assert!(!should_suppress_focus_click(
+            FocusHideMarker { hidden_at, cursor },
+            hidden_at + Duration::from_millis(301),
+            cursor,
+        ));
+    }
+
+    #[test]
     fn push_visibility_action_drops_superseded_hide_before_show() {
-        let mut queue = vec![TrayAction::ToggleAutostart];
+        let mut queue = vec![TrayAction::AutostartResult(Ok(()))];
         push_visibility_action(&mut queue, TrayAction::HideWindow);
         assert_eq!(
             queue,
-            vec![TrayAction::ToggleAutostart, TrayAction::HideWindow]
+            vec![TrayAction::AutostartResult(Ok(())), TrayAction::HideWindow]
         );
 
         push_visibility_action(&mut queue, TrayAction::ShowWindow);
         assert_eq!(
             queue,
-            vec![TrayAction::ToggleAutostart, TrayAction::ShowWindow]
+            vec![TrayAction::AutostartResult(Ok(())), TrayAction::ShowWindow]
         );
 
         push_visibility_action(&mut queue, TrayAction::HideWindow);
         assert_eq!(
             queue,
-            vec![TrayAction::ToggleAutostart, TrayAction::HideWindow]
+            vec![TrayAction::AutostartResult(Ok(())), TrayAction::HideWindow]
         );
     }
 }

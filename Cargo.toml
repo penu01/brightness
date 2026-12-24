@@ -2,6 +2,7 @@
 name = "luma-control"
 version = "1.0.0"
 edition = "2021"
+rust-version = "1.92"
 description = "Hafif ve güvenilir Windows parlaklık ve kontrast kontrol uygulaması (DDC/CI + WMI)"
 
 [[bin]]
@@ -10,9 +11,13 @@ path = "src/main.rs"
 
 [dependencies]
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
-tray-icon = "0.19"
+tray-icon = "0.27"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[patch.crates-io]
+# Keep tray window creation and teardown fixes local until upstream carries them.
+tray-icon = { path = "vendor/tray-icon" }
 
 [dependencies.windows]
 version = "0.58"
@@ -27,6 +32,7 @@ features = [
     "Win32_System_Variant",
     "Win32_System_Ole",
     "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
     "Win32_System_Console",
     "Win32_System_Threading",
     "Win32_UI_ColorSystem",
