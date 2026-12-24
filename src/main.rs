@@ -16,7 +16,7 @@ use windows::core::PCWSTR;
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
-const WINDOW_TITLE: &str = "LumaControl — Parlaklık Kontrolü";
+const WINDOW_TITLE: &str = "DimKit — Parlaklık Kontrolü";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -42,14 +42,14 @@ fn main() -> ExitCode {
         Ok(None) => {
             if let Err(e) = single_instance::signal_existing_instance() {
                 show_error_dialog(&format!(
-                    "LumaControl zaten çalışıyor ancak mevcut pencereye ulaşılamadı: {e}"
+                    "DimKit zaten çalışıyor ancak mevcut pencereye ulaşılamadı: {e}"
                 ));
                 return ExitCode::FAILURE;
             }
             return ExitCode::SUCCESS;
         }
         Err(e) => {
-            show_error_dialog(&format!("LumaControl başlatılamadı: {e}"));
+            show_error_dialog(&format!("DimKit başlatılamadı: {e}"));
             return ExitCode::FAILURE;
         }
     };
@@ -79,10 +79,10 @@ fn main() -> ExitCode {
     };
 
     if let Err(e) = eframe::run_native(
-        "LumaControl",
+        "DimKit",
         native_options,
         Box::new(move |cc| {
-            Ok(Box::new(ui::LumaApp::new(
+            Ok(Box::new(ui::DimKitApp::new(
                 cc,
                 WINDOW_TITLE.to_string(),
                 start_minimized,
@@ -90,7 +90,7 @@ fn main() -> ExitCode {
             )))
         }),
     ) {
-        show_error_dialog(&format!("LumaControl penceresi başlatılamadı: {e}"));
+        show_error_dialog(&format!("DimKit penceresi başlatılamadı: {e}"));
         return ExitCode::FAILURE;
     }
 
@@ -99,7 +99,7 @@ fn main() -> ExitCode {
 
 fn show_error_dialog(message: &str) {
     let message: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
-    let title: Vec<u16> = "LumaControl"
+    let title: Vec<u16> = "DimKit"
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
@@ -128,7 +128,7 @@ enum Command<'a> {
 }
 
 fn parse_command(args: &[String]) -> Result<Command<'_>, String> {
-    let usage = "Kullanım: LumaControl [--minimized | --list | --diagnose | --set [monitör_adı] <0-100> | --help]";
+    let usage = "Kullanım: DimKit [--minimized | --list | --diagnose | --set [monitör_adı] <0-100> | --help]";
     let (monitor, percent) = match args {
         [] => return Ok(Command::Tray { minimized: false }),
         [arg] if arg == "--minimized" => return Ok(Command::Tray { minimized: true }),
@@ -154,19 +154,19 @@ fn parse_command(args: &[String]) -> Result<Command<'_>, String> {
 fn acquire_display_writer() -> Result<NamedMutex, String> {
     NamedMutex::try_display_writer()
         .map_err(|e| format!("Ekran yazma kilidi açılamadı: {e}"))?
-        .ok_or_else(|| "Ekran denetimi başka bir LumaControl işlemi tarafından kullanılıyor. Sistem tepsisindeki uygulamayı kapatın veya diğer komutun tamamlanmasını bekleyin.".to_string())
+        .ok_or_else(|| "Ekran denetimi başka bir DimKit işlemi tarafından kullanılıyor. Sistem tepsisindeki uygulamayı kapatın veya diğer komutun tamamlanmasını bekleyin.".to_string())
 }
 
 fn run_cli(command: Command<'_>) -> Result<(), String> {
     if command == Command::Help {
-        println!("LumaControl — Windows Parlaklık ve Kontrast Kontrolü (WMI + DDC/CI)");
+        println!("DimKit — Windows Parlaklık ve Kontrast Kontrolü (WMI + DDC/CI)");
         println!("Kullanım:");
-        println!("  LumaControl                 Arayüzü ve sistem tepsisini başlat");
-        println!("  LumaControl --minimized     Sistem tepsisinde gizli başlat");
-        println!("  LumaControl --list          Algılanan monitörleri, parlaklık ve kontrastları listele");
-        println!("  LumaControl --diagnose      Detaylı WMI & DDC/CI tanılama çalıştır");
-        println!("  LumaControl --set <0-100>   Tüm erişilebilir ekranların parlaklığını ayarla");
-        println!("  LumaControl --set <ad> <0-100>  Belirli monitörün parlaklığını ayarla");
+        println!("  DimKit                 Arayüzü ve sistem tepsisini başlat");
+        println!("  DimKit --minimized     Sistem tepsisinde gizli başlat");
+        println!("  DimKit --list          Algılanan monitörleri, parlaklık ve kontrastları listele");
+        println!("  DimKit --diagnose      Detaylı WMI & DDC/CI tanılama çalıştır");
+        println!("  DimKit --set <0-100>   Tüm erişilebilir ekranların parlaklığını ayarla");
+        println!("  DimKit --set <ad> <0-100>  Belirli monitörün parlaklığını ayarla");
         println!("  --set kullanmadan önce sistem tepsisindeki uygulamayı kapatın.");
         return Ok(());
     }

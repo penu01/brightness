@@ -287,7 +287,7 @@ impl UiController {
     }}
 }
 
-pub struct LumaApp {
+pub struct DimKitApp {
     window_title: String,
     controller: UiController,
     tray: Option<AppTray>,
@@ -318,7 +318,7 @@ pub struct LumaApp {
     test_verified: bool,
 }
 
-impl LumaApp {
+impl DimKitApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         window_title: String,
@@ -635,7 +635,7 @@ impl LumaApp {
     }
 }
 
-impl eframe::App for LumaApp {
+impl eframe::App for DimKitApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [31.0 / 255.0, 31.0 / 255.0, 31.0 / 255.0, 1.0]
     }
@@ -651,7 +651,7 @@ impl eframe::App for LumaApp {
     }
 }
 
-impl LumaApp {
+impl DimKitApp {
     fn update_ui(&mut self, ctx: &egui::Context) {
         if self.exiting {
             return;
@@ -666,7 +666,9 @@ impl LumaApp {
         );
         let state = self.controller.snapshot();
         let show_requested = self.show_requested.swap(false, Ordering::SeqCst);
-        let mut actions = self.tray.as_ref().map(|t| t.drain_actions()).unwrap_or_default();
+        let actions = self.tray.as_ref().map(|t| t.drain_actions()).unwrap_or_default();
+        #[cfg(test)]
+        let mut actions = actions;
         #[cfg(test)]
         actions.append(&mut self.test_actions);
         let focused = ctx.input(|i| i.viewport().focused).unwrap_or(false);
@@ -771,7 +773,7 @@ impl LumaApp {
     }
 }
 
-impl LumaApp {
+impl DimKitApp {
     // A monitor can disappear or become unverified in the same frame as an
     // exit. Keep processing the already focused editor, but only as a draft;
     // flushing an orphaned target saves its preference without a display write.
@@ -1085,7 +1087,7 @@ impl LumaApp {
                                             |ui| {
                                                 // Exit icon button (custom vector power symbol)
                                                 if power_icon_button(ui)
-                                                    .on_hover_text("LumaControl'den Çık")
+                                                    .on_hover_text("DimKit'den Çık")
                                                     .clicked()
                                                 {
                                                     self.perform_clean_exit(ctx);
@@ -1691,8 +1693,8 @@ fn apply_win11_theme(ctx: &egui::Context) {
 mod tests {
     use super::*;
 
-    fn test_app() -> LumaApp {
-        LumaApp {
+    fn test_app() -> DimKitApp {
+        DimKitApp {
             window_title: "headless-test".into(),
             controller: UiController::Test { writes: std::cell::RefCell::new(Vec::new()) },
             tray: None,
@@ -1721,7 +1723,7 @@ mod tests {
         }
     }
 
-    fn app_frame(app: &mut LumaApp, ctx: &egui::Context, events: Vec<egui::Event>, focused: bool, close: bool) {
+    fn app_frame(app: &mut DimKitApp, ctx: &egui::Context, events: Vec<egui::Event>, focused: bool, close: bool) {
         let mut input = egui::RawInput { events, focused, ..Default::default() };
         let viewport = input.viewports.entry(egui::ViewportId::ROOT).or_default();
         viewport.focused = Some(focused);

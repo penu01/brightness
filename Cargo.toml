@@ -1,12 +1,12 @@
 [package]
-name = "luma-control"
+name = "dimkit"
 version = "1.0.0"
 edition = "2021"
 rust-version = "1.92"
 description = "Hafif ve güvenilir Windows parlaklık ve kontrast kontrol uygulaması (DDC/CI + WMI)"
 
 [[bin]]
-name = "LumaControl"
+name = "DimKit"
 path = "src/main.rs"
 
 [dependencies]

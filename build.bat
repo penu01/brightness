@@ -10,8 +10,8 @@ if errorlevel 1 (
 where rc.exe >nul 2>&1
 if errorlevel 1 call :setup_sdk_rc
 
-echo [1/4] Onceki LumaControl derleme ciktilari temizleniyor...
-cargo clean --package luma-control
+echo [1/4] Onceki DimKit derleme ciktilari temizleniyor...
+cargo clean --package dimkit
 if errorlevel 1 (
     echo [HATA] Eski debug derleme ciktilari temizlenemedi.
     popd
@@ -19,7 +19,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-cargo clean --package luma-control --release
+cargo clean --package dimkit --release
 if errorlevel 1 (
     echo [HATA] Eski release derleme ciktilari temizlenemedi.
     popd
@@ -27,32 +27,32 @@ if errorlevel 1 (
     exit /b 1
 )
 
-if exist "%~dp0target\release\LumaControl.exe" del /F /Q "%~dp0target\release\LumaControl.exe"
-if exist "%~dp0target\release\LumaControl.exe" (
-    echo [HATA] Eski release LumaControl.exe silinemedi.
+if exist "%~dp0target\release\DimKit.exe" del /F /Q "%~dp0target\release\DimKit.exe"
+if exist "%~dp0target\release\DimKit.exe" (
+    echo [HATA] Eski release DimKit.exe silinemedi.
     popd
     pause
     exit /b 1
 )
 
-if exist "%~dp0LumaControl.exe" del /F /Q "%~dp0LumaControl.exe"
-if exist "%~dp0LumaControl.exe" (
-    echo [HATA] Proje kokundeki eski LumaControl.exe silinemedi.
+if exist "%~dp0DimKit.exe" del /F /Q "%~dp0DimKit.exe"
+if exist "%~dp0DimKit.exe" (
+    echo [HATA] Proje kokundeki eski DimKit.exe silinemedi.
     popd
     pause
     exit /b 1
 )
 
-if exist "%~dp0dist\LumaControl\LumaControl.exe" del /F /Q "%~dp0dist\LumaControl\LumaControl.exe"
-if exist "%~dp0dist\LumaControl\LumaControl.exe" (
-    echo [HATA] Dagitim klasorundeki eski LumaControl.exe silinemedi.
+if exist "%~dp0dist\DimKit\DimKit.exe" del /F /Q "%~dp0dist\DimKit\DimKit.exe"
+if exist "%~dp0dist\DimKit\DimKit.exe" (
+    echo [HATA] Dagitim klasorundeki eski DimKit.exe silinemedi.
     popd
     pause
     exit /b 1
 )
 
-if exist "%~dp0dist\LumaControl.zip" del /F /Q "%~dp0dist\LumaControl.zip"
-if exist "%~dp0dist\LumaControl.zip" (
+if exist "%~dp0dist\DimKit.zip" del /F /Q "%~dp0dist\DimKit.zip"
+if exist "%~dp0dist\DimKit.zip" (
     echo [HATA] Eski dagitim arsivi silinemedi.
     popd
     pause
@@ -68,14 +68,14 @@ if errorlevel 1 (
     exit /b 1
 )
 
-if not exist "%~dp0target\release\LumaControl.exe" (
+if not exist "%~dp0target\release\DimKit.exe" (
     echo [HATA] Derleme basarili gorunuyor ancak release exe bulunamadi.
     popd
     pause
     exit /b 1
 )
 
-if not exist "%~dp0dist\LumaControl" mkdir "%~dp0dist\LumaControl"
+if not exist "%~dp0dist\DimKit" mkdir "%~dp0dist\DimKit"
 if errorlevel 1 (
     echo [HATA] Dagitim klasoru olusturulamadi.
     popd
@@ -84,7 +84,7 @@ if errorlevel 1 (
 )
 
 echo [3/4] Bagimsiz kurulum paketi hazirlaniyor...
-copy /Y "%~dp0target\release\LumaControl.exe" "%~dp0dist\LumaControl\LumaControl.exe" >nul
+copy /Y "%~dp0target\release\DimKit.exe" "%~dp0dist\DimKit\DimKit.exe" >nul
 if errorlevel 1 (
     echo [HATA] Guncel exe dagitim klasorune kopyalanamadi.
     popd
@@ -92,17 +92,17 @@ if errorlevel 1 (
     exit /b 1
 )
 
-copy /Y "%~dp0install.bat" "%~dp0dist\LumaControl\install.bat" >nul
+copy /Y "%~dp0install.bat" "%~dp0dist\DimKit\install.bat" >nul
 if errorlevel 1 goto :package_copy_failed
-copy /Y "%~dp0kill-luma.bat" "%~dp0dist\LumaControl\kill-luma.bat" >nul
+copy /Y "%~dp0kill-dimkit.bat" "%~dp0dist\DimKit\kill-dimkit.bat" >nul
 if errorlevel 1 goto :package_copy_failed
-copy /Y "%~dp0uninstall.bat" "%~dp0dist\LumaControl\uninstall.bat" >nul
+copy /Y "%~dp0uninstall.bat" "%~dp0dist\DimKit\uninstall.bat" >nul
 if errorlevel 1 goto :package_copy_failed
-copy /Y "%~dp0PACKAGE_README.md" "%~dp0dist\LumaControl\README.md" >nul
+copy /Y "%~dp0PACKAGE_README.md" "%~dp0dist\DimKit\README.md" >nul
 if errorlevel 1 goto :package_copy_failed
 
-set "PACKAGE_DIR=%~dp0dist\LumaControl"
-set "PACKAGE_ZIP=%~dp0dist\LumaControl.zip"
+set "PACKAGE_DIR=%~dp0dist\DimKit"
+set "PACKAGE_ZIP=%~dp0dist\DimKit.zip"
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; Compress-Archive -Path (Join-Path $env:PACKAGE_DIR '*') -DestinationPath $env:PACKAGE_ZIP -CompressionLevel Optimal"
 if errorlevel 1 (
     echo [HATA] Kurulum arsivi olusturulamadi.
@@ -112,8 +112,8 @@ if errorlevel 1 (
 )
 
 echo [4/4] Tamamlandi.
-echo Release: "%~dp0target\release\LumaControl.exe"
-echo Dagitim paketi: "%~dp0dist\LumaControl.zip"
+echo Release: "%~dp0target\release\DimKit.exe"
+echo Dagitim paketi: "%~dp0dist\DimKit.zip"
 popd
 exit /b 0
 

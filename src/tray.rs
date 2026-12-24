@@ -248,7 +248,7 @@ impl AppTray {
         let tray_icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
-            .with_tooltip("Parlaklık Kontrolü (LumaControl)")
+            .with_tooltip("Parlaklık Kontrolü (DimKit)")
             .with_icon(icon)
             .build()
             .map_err(|e| format!("Sistem tepsisi ikonu oluşturulamadı: {e}"))?;

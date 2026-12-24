@@ -388,6 +388,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
+name = "dimkit"
+version = "1.0.0"
+dependencies = [
+ "eframe",
+ "serde",
+ "serde_json",
+ "tray-icon",
+ "windows",
+]
+
+[[package]]
 name = "dirs"
 version = "7.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1399,17 +1410,6 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
-
-[[package]]
-name = "luma-control"
-version = "1.0.0"
-dependencies = [
- "eframe",
- "serde",
- "serde_json",
- "tray-icon",
- "windows",
-]
 
 [[package]]
 name = "memchr"

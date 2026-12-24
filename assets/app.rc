@@ -1,4 +1,4 @@
-1 ICON "luma.ico"
+1 ICON "dimkit.ico"
 
 1 VERSIONINFO
 FILEVERSION 1,0,0,0
@@ -10,12 +10,12 @@ BEGIN
   BEGIN
     BLOCK "040904B0"
     BEGIN
-      VALUE "CompanyName", "LumaControl"
-      VALUE "FileDescription", "LumaControl - Windows Parlaklik ve Kontrast Kontrolu"
+      VALUE "CompanyName", "DimKit"
+      VALUE "FileDescription", "DimKit - Windows Parlaklik ve Kontrast Kontrolu"
       VALUE "FileVersion", "1.0.0.0"
-      VALUE "InternalName", "LumaControl"
-      VALUE "OriginalFilename", "LumaControl.exe"
-      VALUE "ProductName", "LumaControl"
+      VALUE "InternalName", "DimKit"
+      VALUE "OriginalFilename", "DimKit.exe"
+      VALUE "ProductName", "DimKit"
       VALUE "ProductVersion", "1.0.0"
     END
   END

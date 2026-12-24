@@ -4,14 +4,14 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=assets/app.rc");
-    println!("cargo:rerun-if-changed=assets/luma.ico");
+    println!("cargo:rerun-if-changed=assets/dimkit.ico");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR missing"));
-    let res_path = out_dir.join("luma_app.res");
+    let res_path = out_dir.join("dimkit_app.res");
 
     let status = Command::new("rc.exe")
         .args([

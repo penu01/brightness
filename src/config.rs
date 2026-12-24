@@ -12,7 +12,7 @@ use windows::Win32::System::Registry::{
 };
 
 const AUTOSTART_REG_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-const AUTOSTART_VALUE_NAME: &str = "LumaControl";
+const AUTOSTART_VALUE_NAME: &str = "DimKit";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BrightnessRange {
@@ -121,7 +121,7 @@ impl AppConfig {
         let appdata = std::env::var_os("APPDATA")?;
         Some(
             PathBuf::from(appdata)
-                .join("LumaControl")
+                .join("DimKit")
                 .join("config.json"),
         )
     }

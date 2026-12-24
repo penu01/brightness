@@ -15,9 +15,9 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{ShowWindowAsync, SW_SHOWNOACTIVATE};
 
-const MUTEX_NAME: &str = "Local\\LumaControl_SingleInstance_Mutex";
-const SHOW_EVENT_NAME: &str = "Local\\LumaControl_ShowFlyout_Event";
-const DISPLAY_WRITER_NAME: &str = "Local\\LumaControl_DisplayWriter_Mutex";
+const MUTEX_NAME: &str = "Local\\DimKit_SingleInstance_Mutex";
+const SHOW_EVENT_NAME: &str = "Local\\DimKit_ShowFlyout_Event";
+const DISPLAY_WRITER_NAME: &str = "Local\\DimKit_DisplayWriter_Mutex";
 const WAIT_OBJECT_0: u32 = 0;
 
 fn wide(s: &str) -> Vec<u16> {
@@ -201,7 +201,7 @@ mod tests {
 
     #[test]
     fn named_mutex_excludes_another_writer_until_guard_drops() {
-        let name = format!("Local\\LumaControl_TestWriter_{}", std::process::id());
+        let name = format!("Local\\DimKit_TestWriter_{}", std::process::id());
         let first = NamedMutex::try_create(&name).unwrap().unwrap();
         assert!(NamedMutex::try_create(&name).unwrap().is_none());
         drop(first);

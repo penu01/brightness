@@ -487,7 +487,7 @@ mod tests {
 
     #[test]
     fn cli_journal_names_follow_the_session_lock_scope() {
-        let config = Path::new("LumaControl/config.json");
+        let config = Path::new("DimKit/config.json");
         let first = cli_journal_path(config, 5);
         let second = cli_journal_path(config, 6);
         assert_eq!(first, cli_journal_path(config, 5));

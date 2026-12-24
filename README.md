@@ -1,4 +1,4 @@
-# LumaControl
+# DimKit
 
 Rust ile yazılmış, hafif ve kararlı Windows 10/11 parlaklık ve kontrast kontrol uygulaması.
 
@@ -15,20 +15,22 @@ Rust ile yazılmış, hafif ve kararlı Windows 10/11 parlaklık ve kontrast kon
 - **Windows ile Otomatik Başlatma & Tek-Örnek Koruması.**
 
 ## Kurulum
-1. Gönderilen `LumaControl.zip` paketini bir klasöre çıkarıp içindeki `install.bat` dosyasını çalıştırın. Kaynak projeden kurulum için proje kökündeki `install.bat` dosyasını kullanın.
-2. Uygulama `%LOCALAPPDATA%\LumaControl\LumaControl.exe` konumuna kurulur, Başlat Menüsü kısayolu oluşturulur ve sistem tepsisinde çalışır.
+**Önceki sürümden geçiş:** Önceki sürümü tamamen kapatın ve otomatik başlatmasını devre dışı bırakın. Ayarlar otomatik olarak taşınmaz; önceki sürüm ve DimKit aynı anda ekranları denetlememelidir.
+
+1. Gönderilen `DimKit.zip` paketini bir klasöre çıkarıp içindeki `install.bat` dosyasını çalıştırın. Kaynak projeden kurulum için proje kökündeki `install.bat` dosyasını kullanın.
+2. Uygulama `%LOCALAPPDATA%\DimKit\DimKit.exe` konumuna kurulur, Başlat Menüsü kısayolu oluşturulur ve sistem tepsisinde çalışır.
 3. Kaldırmak için kurulum paketindeki `uninstall.bat` dosyasını çalıştırın.
 
 ## Derleme
-Proje kökündeki `build.bat` eski debug/release Cargo çıktılarını ve önceki dağıtım dosyalarını temizler, release'i oluşturur ve `dist\LumaControl.zip` bağımsız kurulum paketini hazırlar. ZIP içindeki exe ve betikler kurulum için yeterlidir; kaynak kod, Cargo veya depo klasörü gerekmez. Kurulu uygulama ve kullanıcı ayarları build sırasında silinmez. Paket içindeki kullanıcı yönergeleri `PACKAGE_README.md` dosyasından oluşturulur.
+Proje kökündeki `build.bat` eski debug/release Cargo çıktılarını ve önceki dağıtım dosyalarını temizler, release'i oluşturur ve `dist\DimKit.zip` bağımsız kurulum paketini hazırlar. ZIP içindeki exe ve betikler kurulum için yeterlidir; kaynak kod, Cargo veya depo klasörü gerekmez. Kurulu uygulama ve kullanıcı ayarları build sırasında silinmez. Paket içindeki kullanıcı yönergeleri `PACKAGE_README.md` dosyasından oluşturulur.
 
 ## Komut Satırı (CLI)
 ```powershell
-LumaControl.exe --list                # Monitörleri, parlaklık ve kontrastları listele
-LumaControl.exe --diagnose            # WMI & DDC/CI tanılama çıktısı
-LumaControl.exe --set 60              # Tüm ekranları %60 yap
-LumaControl.exe --set VG249QM5A 75    # Belirli monitörü %75 yap
-LumaControl.exe --minimized           # Sistem tepsisinde gizli başlat
+DimKit.exe --list                # Monitörleri, parlaklık ve kontrastları listele
+DimKit.exe --diagnose            # WMI & DDC/CI tanılama çıktısı
+DimKit.exe --set 60              # Tüm ekranları %60 yap
+DimKit.exe --set VG249QM5A 75    # Belirli monitörü %75 yap
+DimKit.exe --minimized           # Sistem tepsisinde gizli başlat
 ```
 
-`--set` komutunu kullanmadan önce LumaControl'ü sistem tepsisinden kapatın. Yazılım karartmada artırma kapalıyken `--set 100`, komut satırının uyguladığı eğri hâlâ etkinse önceki gamma eğrisini geri yükler.
+`--set` komutunu kullanmadan önce DimKit'ü sistem tepsisinden kapatın. Yazılım karartmada artırma kapalıyken `--set 100`, komut satırının uyguladığı eğri hâlâ etkinse önceki gamma eğrisini geri yükler.
