@@ -3,7 +3,7 @@ setlocal
 chcp 65001 >nul
 
 echo ============================================
-echo   DimKit v1.0.0 - Kurulum
+echo   DimKit v1.0.1 - Kurulum
 echo ============================================
 echo.
 

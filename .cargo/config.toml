@@ -1,0 +1,3 @@
+[target.'cfg(all(windows, target_env = "msvc"))']
+# Bundle the C runtime so DimKit can run without the VC++ Redistributable.
+rustflags = ["-C", "target-feature=+crt-static"]
