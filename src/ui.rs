@@ -31,6 +31,32 @@ const MARGIN_FROM_EDGE: f32 = 12.0;
 const FOOTER_HEIGHT: f32 = 46.0;
 const TRAY_RESTORE_WARNING: &str = "Sistem tepsisi simgesi yeniden eklenemedi";
 
+fn slider_commit_value(
+    response: &egui::Response,
+    apply_on_release: bool,
+    pending: &mut HashMap<String, u32>,
+    monitor_id: &str,
+    value: u32,
+) -> Option<u32> {
+    if apply_on_release && response.drag_stopped() {
+        let last_drag_value = pending.remove(monitor_id);
+        return Some(if response.changed() {
+            value
+        } else {
+            last_drag_value.unwrap_or(value)
+        });
+    }
+    if !response.changed() {
+        return None;
+    }
+    if apply_on_release && response.dragged() {
+        pending.insert(monitor_id.to_owned(), value);
+        return None;
+    }
+    pending.remove(monitor_id);
+    Some(value)
+}
+
 #[derive(Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
 enum LimitKind {
     Brightness,
@@ -1234,28 +1260,15 @@ impl DimKitApp {
                     .show_value(false)
                     .trailing_fill(true);
 
-                let resp = ui.add_enabled(controllable, slider);
-                if apply_on_release {
-                    if resp.drag_stopped() {
-                        let pending = self.pending_brightness.remove(&monitor.id);
-                        let final_val = if resp.changed() {
-                            val
-                        } else {
-                            pending.unwrap_or(val)
-                        };
-                        self.apply_brightness(all_monitors, &monitor.id, final_val);
-                    } else if resp.changed() {
-                        if resp.dragged() {
-                            self.pending_brightness.insert(monitor.id.clone(), val);
-                        } else {
-                            // Single click on slider track or keyboard step -> apply immediately
-                            self.pending_brightness.remove(&monitor.id);
-                            self.apply_brightness(all_monitors, &monitor.id, val);
-                        }
-                    }
-                } else if resp.changed() {
-                    self.pending_brightness.remove(&monitor.id);
-                    self.apply_brightness(all_monitors, &monitor.id, val);
+                let response = ui.add_enabled(controllable, slider);
+                if let Some(value) = slider_commit_value(
+                    &response,
+                    apply_on_release,
+                    &mut self.pending_brightness,
+                    &monitor.id,
+                    val,
+                ) {
+                    self.apply_brightness(all_monitors, &monitor.id, value);
                 }
             });
 
@@ -1283,27 +1296,15 @@ impl DimKitApp {
                         .show_value(false)
                         .trailing_fill(true);
 
-                    let c_resp = ui.add(c_slider);
-                    if apply_on_release {
-                        if c_resp.drag_stopped() {
-                            let pending = self.pending_contrast.remove(&monitor.id);
-                            let final_c = if c_resp.changed() {
-                                c_val
-                            } else {
-                                pending.unwrap_or(c_val)
-                            };
-                            self.apply_contrast(&monitor.id, final_c);
-                        } else if c_resp.changed() {
-                            if c_resp.dragged() {
-                                self.pending_contrast.insert(monitor.id.clone(), c_val);
-                            } else {
-                                self.pending_contrast.remove(&monitor.id);
-                                self.apply_contrast(&monitor.id, c_val);
-                            }
-                        }
-                    } else if c_resp.changed() {
-                        self.pending_contrast.remove(&monitor.id);
-                        self.apply_contrast(&monitor.id, c_val);
+                    let response = ui.add(c_slider);
+                    if let Some(value) = slider_commit_value(
+                        &response,
+                        apply_on_release,
+                        &mut self.pending_contrast,
+                        &monitor.id,
+                        c_val,
+                    ) {
+                        self.apply_contrast(&monitor.id, value);
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1692,6 +1693,48 @@ fn apply_win11_theme(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slider_commits_only_at_the_requested_time() {
+        use egui::response::Flags;
+
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut response = ui.label("");
+                let mut pending = HashMap::from([("other".to_owned(), 25)]);
+
+                response.flags = Flags::DRAGGED | Flags::CHANGED;
+                assert_eq!(
+                    slider_commit_value(&response, true, &mut pending, "panel", 60),
+                    None
+                );
+                assert_eq!(pending.get("panel"), Some(&60));
+
+                response.flags = Flags::DRAG_STOPPED;
+                assert_eq!(
+                    slider_commit_value(&response, true, &mut pending, "panel", 50),
+                    Some(60)
+                );
+                assert!(!pending.contains_key("panel"));
+
+                for (flags, apply_on_release) in [
+                    (Flags::CHANGED | Flags::DRAG_STOPPED, true),
+                    (Flags::CHANGED, true),
+                    (Flags::CHANGED | Flags::DRAGGED, false),
+                ] {
+                    pending.insert("panel".to_owned(), 60);
+                    response.flags = flags;
+                    assert_eq!(
+                        slider_commit_value(&response, apply_on_release, &mut pending, "panel", 70),
+                        Some(70)
+                    );
+                    assert!(!pending.contains_key("panel"));
+                }
+                assert_eq!(pending.get("other"), Some(&25));
+            });
+        });
+    }
 
     fn test_app() -> DimKitApp {
         DimKitApp {

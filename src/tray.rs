@@ -424,14 +424,15 @@ fn clear_event_handlers() {
 
 fn load_tray_icon() -> Result<Icon, String> {
     // Windows selects the matching frame for the system tray's DPI.
-    if let Ok(icon) = Icon::from_resource(1, None) {
+    if let Ok(icon) = Icon::from_resource(2, None) {
         return Ok(icon);
     }
     let egui::IconData {
         rgba,
         width,
         height,
-    } = crate::load_app_icon()?;
+    } = eframe::icon_data::from_png_bytes(include_bytes!("../assets/tray-sun.png"))
+        .map_err(|error| format!("Sistem tepsisi ikonu okunamadı: {error}"))?;
     Icon::from_rgba(rgba, width, height).map_err(|error| format!("İkon oluşturulamadı: {error}"))
 }
 

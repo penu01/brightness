@@ -7,6 +7,7 @@ use windows::Win32::Devices::Display::{
     GetVCPFeatureAndVCPFeatureReply, SetMonitorBrightness, SetMonitorContrast, SetVCPFeature,
     PHYSICAL_MONITOR,
 };
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Gdi::HMONITOR;
 
 /// VCP Code 0x10 = Luminance (Hardware Brightness)
@@ -49,6 +50,13 @@ impl PhysicalMonitorsGuard {
                 .map_err(|e| format!("Fiziksel monitör handle alınamadı: {e}"))?;
 
             Ok(Self { monitors })
+        }
+    }
+
+    fn single_handle(&self) -> Result<HANDLE, String> {
+        match self.monitors.as_slice() {
+            [monitor] => Ok(monitor.hPhysicalMonitor),
+            _ => Err("Birden fazla fiziksel monitör aynı ekran kaynağını kullanıyor".to_string()),
         }
     }
 }
@@ -117,14 +125,6 @@ pub fn write_contrast(
     )
 }
 
-fn vcp_to_percent(current: u32, maximum: u32) -> Option<u32> {
-    if maximum == 0 {
-        return None;
-    }
-    let pct = ((current as f64 / maximum as f64) * 100.0).round() as u32;
-    Some(pct.min(100))
-}
-
 fn range_to_percent(current: u32, min_v: u32, max_v: u32) -> Option<u32> {
     if max_v <= min_v {
         return None;
@@ -173,7 +173,7 @@ fn read_vcp_or_hl<F>(
     err_msg: &str,
 ) -> Result<DdcValue, String>
 where
-    F: Fn(windows::Win32::Foundation::HANDLE, *mut u32, *mut u32, *mut u32) -> i32,
+    F: Fn(HANDLE, *mut u32, *mut u32, *mut u32) -> i32,
 {
     let hmonitor = HMONITOR(hmonitor_raw as *mut _);
     let mut last_err = String::new();
@@ -191,46 +191,32 @@ where
             }
         };
 
-        let [pm] = guard.monitors.as_slice() else {
-            return Err(
-                "Birden fazla fiziksel monitör aynı ekran kaynağını kullanıyor".to_string(),
+        let handle = guard.single_handle()?;
+        unsafe {
+            let (mut current, mut maximum) = (0, 0);
+            let ok = GetVCPFeatureAndVCPFeatureReply(
+                handle,
+                vcp_code,
+                None,
+                &mut current,
+                Some(&mut maximum),
             );
-        };
-        {
-            unsafe {
-                // 1. Low-level VCP feature
-                let mut current: u32 = 0;
-                let mut maximum: u32 = 0;
-                let ok = GetVCPFeatureAndVCPFeatureReply(
-                    pm.hPhysicalMonitor,
-                    vcp_code,
-                    None,
-                    &mut current,
-                    Some(&mut maximum),
-                );
-                if ok != 0 {
-                    if let Some(percent) = vcp_to_percent(current, maximum) {
-                        return Ok(DdcValue {
-                            percent,
-                            range: DdcRange::Vcp { max: maximum },
-                        });
-                    }
+            if ok != 0 {
+                if let Some(percent) = range_to_percent(current, 0, maximum) {
+                    return Ok(DdcValue {
+                        percent,
+                        range: DdcRange::Vcp { max: maximum },
+                    });
                 }
+            }
 
-                // 2. Fallback to High-level API
-                let mut min_v: u32 = 0;
-                let mut cur_v: u32 = 0;
-                let mut max_v: u32 = 0;
-                if hl_get(pm.hPhysicalMonitor, &mut min_v, &mut cur_v, &mut max_v) != 0 {
-                    if let Some(percent) = range_to_percent(cur_v, min_v, max_v) {
-                        return Ok(DdcValue {
-                            percent,
-                            range: DdcRange::HighLevel {
-                                min: min_v,
-                                max: max_v,
-                            },
-                        });
-                    }
+            let (mut min, mut current, mut max) = (0, 0, 0);
+            if hl_get(handle, &mut min, &mut current, &mut max) != 0 {
+                if let Some(percent) = range_to_percent(current, min, max) {
+                    return Ok(DdcValue {
+                        percent,
+                        range: DdcRange::HighLevel { min, max },
+                    });
                 }
             }
         }
@@ -251,8 +237,8 @@ fn write_vcp_or_hl<FG, FS>(
     err_msg: &str,
 ) -> Result<(), String>
 where
-    FG: Fn(windows::Win32::Foundation::HANDLE, *mut u32, *mut u32, *mut u32) -> i32,
-    FS: Fn(windows::Win32::Foundation::HANDLE, u32) -> i32,
+    FG: Fn(HANDLE, *mut u32, *mut u32, *mut u32) -> i32,
+    FS: Fn(HANDLE, u32) -> i32,
 {
     let hmonitor = HMONITOR(target.hmonitor_raw as *mut _);
     let id = target
@@ -281,22 +267,18 @@ where
         {
             return Err("Monitör bağlantısı değişti — Yenile'ye basın".to_string());
         }
-        let [pm] = guard.monitors.as_slice() else {
-            return Err(
-                "Birden fazla fiziksel monitör aynı ekran kaynağını kullanıyor".to_string(),
-            );
-        };
+        let handle = guard.single_handle()?;
         unsafe {
             if write_for_range(
                 range,
                 percent,
-                |value| SetVCPFeature(pm.hPhysicalMonitor, vcp_code, value) != 0,
+                |value| SetVCPFeature(handle, vcp_code, value) != 0,
                 || {
                     let (mut min, mut current, mut max) = (0, 0, 0);
-                    (hl_get(pm.hPhysicalMonitor, &mut min, &mut current, &mut max) != 0)
+                    (hl_get(handle, &mut min, &mut current, &mut max) != 0)
                         .then_some((min, max))
                 },
-                |value| hl_set(pm.hPhysicalMonitor, value) != 0,
+                |value| hl_set(handle, value) != 0,
             ) {
                 return Ok(());
             }
@@ -314,11 +296,11 @@ mod tests {
 
     #[test]
     fn vcp_scaling_preserves_zero_based_behavior() {
-        assert_eq!(vcp_to_percent(0, 100), Some(0));
-        assert_eq!(vcp_to_percent(50, 100), Some(50));
-        assert_eq!(vcp_to_percent(128, 255), Some(50));
-        assert_eq!(vcp_to_percent(300, 100), Some(100));
-        assert_eq!(vcp_to_percent(50, 0), None);
+        assert_eq!(range_to_percent(0, 0, 100), Some(0));
+        assert_eq!(range_to_percent(50, 0, 100), Some(50));
+        assert_eq!(range_to_percent(128, 0, 255), Some(50));
+        assert_eq!(range_to_percent(300, 0, 100), Some(100));
+        assert_eq!(range_to_percent(50, 0, 0), None);
 
         assert_eq!(percent_to_range(0, 0, 255), 0);
         assert_eq!(percent_to_range(50, 0, 255), 128);

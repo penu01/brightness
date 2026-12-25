@@ -40,6 +40,22 @@ impl BrightnessRange {
     pub fn clamp(self, value: u32) -> u32 {
         value.clamp(self.min, self.max)
     }
+
+    fn for_monitor(limits: &HashMap<String, Self>, id: &str) -> Self {
+        limits
+            .get(id)
+            .map(|range| Self::sanitized(range.min, range.max))
+            .unwrap_or_default()
+    }
+
+    fn store_for_monitor(self, limits: &mut HashMap<String, Self>, id: &str) -> Self {
+        if self.is_custom() {
+            limits.insert(id.to_owned(), self);
+        } else {
+            limits.remove(id);
+        }
+        self
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -68,39 +84,19 @@ pub struct AppConfig {
 
 impl AppConfig {
     pub fn range_for(&self, id: &str) -> BrightnessRange {
-        self.monitor_limits
-            .get(id)
-            .copied()
-            .map(|r| BrightnessRange::sanitized(r.min, r.max))
-            .unwrap_or_default()
+        BrightnessRange::for_monitor(&self.monitor_limits, id)
     }
 
     pub fn set_range_for(&mut self, id: &str, min: u32, max: u32) -> BrightnessRange {
-        let r = BrightnessRange::sanitized(min, max);
-        if r.is_custom() {
-            self.monitor_limits.insert(id.to_string(), r);
-        } else {
-            self.monitor_limits.remove(id);
-        }
-        r
+        BrightnessRange::sanitized(min, max).store_for_monitor(&mut self.monitor_limits, id)
     }
 
     pub fn contrast_range_for(&self, id: &str) -> BrightnessRange {
-        self.contrast_limits
-            .get(id)
-            .copied()
-            .map(|r| BrightnessRange::sanitized(r.min, r.max))
-            .unwrap_or_default()
+        BrightnessRange::for_monitor(&self.contrast_limits, id)
     }
 
     pub fn set_contrast_range_for(&mut self, id: &str, min: u32, max: u32) -> BrightnessRange {
-        let r = BrightnessRange::sanitized(min, max);
-        if r.is_custom() {
-            self.contrast_limits.insert(id.to_string(), r);
-        } else {
-            self.contrast_limits.remove(id);
-        }
-        r
+        BrightnessRange::sanitized(min, max).store_for_monitor(&mut self.contrast_limits, id)
     }
 
     pub fn boost_for(&self, id: &str) -> u32 {

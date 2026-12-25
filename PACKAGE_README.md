@@ -1,14 +1,16 @@
 # DimKit Kurulum Paketi
 
 ## Kurulum
-**Önceki sürümden geçiş:** Önceki sürümü tamamen kapatın ve otomatik başlatmasını devre dışı bırakın. Ayarlar otomatik olarak taşınmaz; önceki sürüm ve DimKit aynı anda ekranları denetlememelidir.
+Güncellemeden önce çalışan DimKit'i sistem tepsisindeki **Çıkış** seçeneğiyle kapatın.
 
-1. ZIP dosyasının tamamını bir klasöre çıkarın.
-2. Klasördeki `install.bat` dosyasını çalıştırın.
-3. Uygulama `%LOCALAPPDATA%\DimKit` konumuna kurulur ve Başlat Menüsü kısayolu oluşturulur.
+- **Kurulum dosyası.** `DimKit-Setup.exe` dosyasını açın ve kurulum adımlarını izleyin.
+- **ZIP arşivi.** Arşivin tamamını bir klasöre çıkarın ve içindeki `install.bat` dosyasını çalıştırın.
+
+DimKit, yönetici izni gerektirmeden `%LOCALAPPDATA%\DimKit` konumuna kurulur ve Başlat Menüsü'ne kısayol ekler. Ekran denetimlerini açmak için saat yanındaki güneş simgesine tıklayın.
 
 ## Kaldırma
-Kurulum paketindeki `uninstall.bat` dosyasını çalıştırın. Kullanıcı ayarları `%APPDATA%\DimKit\config.json` konumunda korunur.
+- **Kurulum dosyasıyla yüklediyseniz** Başlat Menüsü'ndeki **DimKit Kaldır** kısayolunu kullanın. Bu işlem DimKit ayarlarını da siler.
+- **ZIP ile yüklediyseniz** arşivden çıkardığınız `uninstall.bat` dosyasını çalıştırın. Ayarlar `%APPDATA%\DimKit\config.json` konumunda korunur.
 
 ## Gereksinimler
 64 bit Windows 10 veya Windows 11. Parlaklık ve kontrast kontrolü monitörün ve bağlantı türünün desteğine bağlıdır.

@@ -1,8 +1,9 @@
 1 ICON "dimkit.ico"
+2 ICON "tray-sun.ico"
 
 1 VERSIONINFO
-FILEVERSION 1,0,3,0
-PRODUCTVERSION 1,0,3,0
+FILEVERSION 1,0,4,0
+PRODUCTVERSION 1,0,4,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -12,11 +13,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "DimKit"
       VALUE "FileDescription", "DimKit - Windows Parlaklik ve Kontrast Kontrolu"
-      VALUE "FileVersion", "1.0.3.0"
+      VALUE "FileVersion", "1.0.4.0"
       VALUE "InternalName", "DimKit"
       VALUE "OriginalFilename", "DimKit.exe"
       VALUE "ProductName", "DimKit"
-      VALUE "ProductVersion", "1.0.3"
+      VALUE "ProductVersion", "1.0.4"
     END
   END
   BLOCK "VarFileInfo"
