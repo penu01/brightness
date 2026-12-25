@@ -2,6 +2,7 @@
 
 mod config;
 mod display;
+mod renderer;
 mod single_instance;
 mod tray;
 mod ui;
@@ -9,8 +10,10 @@ mod ui;
 use crate::config::AppConfig;
 use crate::display::wmi::WmiBrightnessClient;
 use crate::display::{gamma, probe_all_monitors, probe_with_diagnostics, BackendKind};
+use crate::renderer::RenderBackend;
 use crate::single_instance::{NamedMutex, SingleInstance};
 use eframe::egui;
+use std::cell::Cell;
 use std::process::ExitCode;
 use windows::core::PCWSTR;
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
@@ -20,8 +23,11 @@ const WINDOW_TITLE: &str = "DimKit — Parlaklık Kontrolü";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let start_minimized = match parse_command(&args) {
-        Ok(Command::Tray { minimized }) => minimized,
+    let (start_minimized, renderer) = match parse_command(&args) {
+        Ok(Command::Tray {
+            minimized,
+            renderer,
+        }) => (minimized, renderer),
         command => {
             unsafe {
                 let _ = AttachConsole(ATTACH_PARENT_PROCESS);
@@ -53,8 +59,6 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let show_listener = instance.show_listener_starter();
-
     let _display_writer = match acquire_display_writer() {
         Ok(guard) => guard,
         Err(error) => {
@@ -63,46 +67,72 @@ fn main() -> ExitCode {
         }
     };
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(WINDOW_TITLE)
+        .with_inner_size([ui::FLYOUT_WIDTH, 210.0])
+        .with_visible(!start_minimized)
+        .with_decorations(false)
+        .with_taskbar(false)
+        .with_always_on_top()
+        .with_resizable(false);
+    if let Ok(icon) = load_app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(WINDOW_TITLE)
-            .with_inner_size([ui::FLYOUT_WIDTH, 210.0])
-            .with_visible(!start_minimized)
-            .with_decorations(false)
-            .with_taskbar(false)
-            .with_always_on_top()
-            .with_resizable(false),
+        viewport,
         depth_buffer: 0,
         stencil_buffer: 0,
         multisampling: 0,
+        // Reuse the winit event loop when a graphics backend fails during startup.
+        run_and_return: true,
         ..Default::default()
     };
 
-    if let Err(e) = eframe::run_native(
-        "DimKit",
-        native_options,
-        Box::new(move |cc| {
-            Ok(Box::new(ui::DimKitApp::new(
-                cc,
-                WINDOW_TITLE.to_string(),
-                start_minimized,
-                show_listener,
-            )))
-        }),
-    ) {
-        show_error_dialog(&format!("DimKit penceresi başlatılamadı: {e}"));
-        return ExitCode::FAILURE;
+    let app_started = Cell::new(false);
+    let backends = renderer.as_ref().map_or(
+        RenderBackend::FALLBACK_ORDER.as_slice(),
+        std::slice::from_ref,
+    );
+    let mut errors = Vec::new();
+    for &backend in backends {
+        match backend.run(
+            "DimKit",
+            native_options.clone(),
+            Box::new(|cc| {
+                app_started.set(true);
+                Ok(Box::new(ui::DimKitApp::new(
+                    cc,
+                    WINDOW_TITLE.to_string(),
+                    start_minimized,
+                    instance.show_listener_starter(),
+                )))
+            }),
+        ) {
+            Ok(()) => return ExitCode::SUCCESS,
+            Err(error) => {
+                errors.push(format!("{}: {error}", backend.name()));
+                if app_started.get() || !renderer::is_startup_graphics_error(&error) {
+                    break;
+                }
+            }
+        }
     }
 
-    ExitCode::SUCCESS
+    show_error_dialog(&format!(
+        "DimKit penceresi başlatılamadı.\n\n{}\n\nMonitörleri listelemek için DimKit.exe --list komutunu kullanabilirsiniz.",
+        errors.join("\n")
+    ));
+    ExitCode::FAILURE
+}
+
+fn load_app_icon() -> Result<egui::IconData, String> {
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/dimkit.png"))
+        .map_err(|error| format!("İkon okunamadı: {error}"))
 }
 
 fn show_error_dialog(message: &str) {
     let message: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
-    let title: Vec<u16> = "DimKit"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let title: Vec<u16> = "DimKit".encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
         let _ = MessageBoxW(
             None,
@@ -117,6 +147,7 @@ fn show_error_dialog(message: &str) {
 enum Command<'a> {
     Tray {
         minimized: bool,
+        renderer: Option<RenderBackend>,
     },
     Help,
     List,
@@ -128,10 +159,31 @@ enum Command<'a> {
 }
 
 fn parse_command(args: &[String]) -> Result<Command<'_>, String> {
-    let usage = "Kullanım: DimKit [--minimized | --list | --diagnose | --set [monitör_adı] <0-100> | --help]";
+    let (window_args, minimized) = match args {
+        [first, rest @ ..] if first == "--minimized" => (rest, true),
+        [rest @ .., last] if last == "--minimized" => (rest, true),
+        _ => (args, false),
+    };
+    match window_args {
+        [] => {
+            return Ok(Command::Tray {
+                minimized,
+                renderer: None,
+            })
+        }
+        [flag] => {
+            if let Some(renderer) = RenderBackend::from_flag(flag) {
+                return Ok(Command::Tray {
+                    minimized,
+                    renderer: Some(renderer),
+                });
+            }
+        }
+        _ => {}
+    }
+
+    let usage = "Kullanım: DimKit [[--minimized] [--dx9 | --dx11 | --dx12 | --compat] | --list | --diagnose | --set [monitör_adı] <0-100> | --help]";
     let (monitor, percent) = match args {
-        [] => return Ok(Command::Tray { minimized: false }),
-        [arg] if arg == "--minimized" => return Ok(Command::Tray { minimized: true }),
         [arg] if arg == "--help" || arg == "-h" => return Ok(Command::Help),
         [arg] if arg == "--list" => return Ok(Command::List),
         [arg] if arg == "--diagnose" => return Ok(Command::Diagnose),
@@ -163,7 +215,12 @@ fn run_cli(command: Command<'_>) -> Result<(), String> {
         println!("Kullanım:");
         println!("  DimKit                 Arayüzü ve sistem tepsisini başlat");
         println!("  DimKit --minimized     Sistem tepsisinde gizli başlat");
-        println!("  DimKit --list          Algılanan monitörleri, parlaklık ve kontrastları listele");
+        println!("  DimKit --dx9           Arayüzü Direct3D 9 ile başlat");
+        println!("  DimKit --dx11          Arayüzü Direct3D 11 ile başlat");
+        println!("  DimKit --dx12          Arayüzü Direct3D 12 ile başlat (--compat ile aynı)");
+        println!(
+            "  DimKit --list          Algılanan monitörleri, parlaklık ve kontrastları listele"
+        );
         println!("  DimKit --diagnose      Detaylı WMI & DDC/CI tanılama çalıştır");
         println!("  DimKit --set <0-100>   Tüm erişilebilir ekranların parlaklığını ayarla");
         println!("  DimKit --set <ad> <0-100>  Belirli monitörün parlaklığını ayarla");
@@ -275,6 +332,32 @@ fn apply_sync(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graphics_options_can_start_visible_or_minimized() {
+        for (args, minimized, renderer) in [
+            (&["--compat"][..], false, RenderBackend::Dx12),
+            (&["--dx12"][..], false, RenderBackend::Dx12),
+            (&["--dx11", "--minimized"], true, RenderBackend::Dx11),
+            (&["--minimized", "--dx9"], true, RenderBackend::Dx9),
+        ] {
+            let args: Vec<_> = args.iter().map(|arg| (*arg).to_owned()).collect();
+            assert_eq!(
+                parse_command(&args),
+                Ok(Command::Tray {
+                    minimized,
+                    renderer: Some(renderer),
+                })
+            );
+        }
+        for flags in [
+            ["--dx9", "--dx11"],
+            ["--dx9", "--list"],
+            ["--minimized", "--list"],
+        ] {
+            assert!(parse_command(&flags.map(str::to_owned)).is_err());
+        }
+    }
 
     #[test]
     fn cli_parses_named_and_all_monitor_sets() {

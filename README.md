@@ -17,12 +17,20 @@ Rust ile yazılmış, hafif ve kararlı Windows 10/11 parlaklık ve kontrast kon
 ## Kurulum
 **Önceki sürümden geçiş:** Önceki sürümü tamamen kapatın ve otomatik başlatmasını devre dışı bırakın. Ayarlar otomatik olarak taşınmaz; önceki sürüm ve DimKit aynı anda ekranları denetlememelidir.
 
-1. Gönderilen `DimKit.zip` paketini bir klasöre çıkarıp içindeki `install.bat` dosyasını çalıştırın. Kaynak projeden kurulum için proje kökündeki `install.bat` dosyasını kullanın.
-2. Uygulama `%LOCALAPPDATA%\DimKit\DimKit.exe` konumuna kurulur, Başlat Menüsü kısayolu oluşturulur ve sistem tepsisinde çalışır.
-3. Kaldırmak için kurulum paketindeki `uninstall.bat` dosyasını çalıştırın.
+1. `DimKit-Setup.exe` dosyasını çalıştırın. Çevrimdışı kurulum paketi gerekli DLL’leri içerir.
+2. DimKit, yönetici izni gerektirmeden `%LOCALAPPDATA%\DimKit` konumuna kurulur. Başlat Menüsü’ndeki **DimKit** klasörüne **DimKit** ve **DimKit Kaldır** kısayolları eklenir. Güncellemeden önce çalışan DimKit’i sistem tepsisinden kapatın.
+3. **DimKit Kaldır** kısayolundan veya Windows **Ayarlar → Uygulamalar** bölümünden kaldırabilirsiniz. Setup’ın kaldırıcısı DimKit’in ayarlarını, gamma kayıtlarını, otomatik başlatma kaydını ve kısayollarını da siler.
+
+ZIP ile kurmak için `DimKit.zip` dosyasının tamamını çıkarın ve içindeki `install.bat` dosyasını çalıştırın. Bu dağıtımın kaldırma betiği `uninstall.bat` dosyasıdır.
 
 ## Derleme
-Proje kökündeki `build.bat` eski debug/release Cargo çıktılarını ve önceki dağıtım dosyalarını temizler, release'i oluşturur ve `dist\DimKit.zip` bağımsız kurulum paketini hazırlar. ZIP içindeki exe ve betikler kurulum için yeterlidir; kaynak kod, Cargo veya depo klasörü gerekmez. Kurulu uygulama ve kullanıcı ayarları build sırasında silinmez. Paket içindeki kullanıcı yönergeleri `PACKAGE_README.md` dosyasından oluşturulur.
+Proje kökündeki `build.bat` eski debug/release Cargo çıktılarını ve önceki dağıtım dosyalarını temizler, release'i oluşturur ve `dist\DimKit.zip` bağımsız x64 kurulum paketini hazırlar. İlk paketlemede `stage-angle.ps1` Direct3D 9 ve 11 kitaplıklarını MSYS2’den indirip SHA-256 ile doğrular. Sonraki derlemeler `target\angle` önbelleğini kullanır. Kurulum için ZIP’in tamamını çıkarın. Paket içindeki kullanıcı yönergeleri `PACKAGE_README.md` dosyasından oluşturulur.
+
+Tek dosyalı kurulum için `build.bat` sonrasında PowerShell’den `powershell -NoProfile -ExecutionPolicy Bypass -File .\build-setup.ps1` çalıştırın. Betik `dist\DimKit-Setup.exe` dosyasını üretir. NSIS, PATH üzerinde bulunamazsa ilk çalıştırmada doğrulanmış derleyici `target\setup-tools` altına indirilir. Setup ve ZIP ayrı dağıtım dosyalarıdır.
+
+## Grafik uyumluluğu
+
+DimKit arayüzü sırasıyla OpenGL, Direct3D 12, Direct3D 11 ve Direct3D 9 ile başlatmayı dener. Belirli bir Direct3D sürümünü denemek için DimKit’i kapatıp `DimKit.exe --dx11`, `DimKit.exe --dx9` veya `DimKit.exe --dx12` komutunu çalıştırın. `--compat` seçeneği Direct3D 12’yi seçer. Direct3D 9 ve 11, paketle gelen ANGLE kitaplıklarını kullanır. Aşağıdaki komutlarla arayüzü açmadan ekranları listeleyebilir veya parlaklığı ayarlayabilirsiniz.
 
 ## Komut Satırı (CLI)
 ```powershell

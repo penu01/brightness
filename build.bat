@@ -100,6 +100,8 @@ copy /Y "%~dp0uninstall.bat" "%~dp0dist\DimKit\uninstall.bat" >nul
 if errorlevel 1 goto :package_copy_failed
 copy /Y "%~dp0PACKAGE_README.md" "%~dp0dist\DimKit\README.md" >nul
 if errorlevel 1 goto :package_copy_failed
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0stage-angle.ps1" -Destination "%~dp0dist\DimKit"
+if errorlevel 1 goto :package_copy_failed
 
 set "PACKAGE_DIR=%~dp0dist\DimKit"
 set "PACKAGE_ZIP=%~dp0dist\DimKit.zip"

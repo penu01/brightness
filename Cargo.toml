@@ -1,6 +1,6 @@
 [package]
 name = "dimkit"
-version = "1.0.1"
+version = "1.0.3"
 edition = "2021"
 rust-version = "1.92"
 description = "Hafif ve güvenilir Windows parlaklık ve kontrast kontrol uygulaması (DDC/CI + WMI)"
@@ -10,7 +10,9 @@ name = "DimKit"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wgpu"] }
+glutin = { version = "0.32.3", default-features = false, features = ["egl", "wgl"] }
+wgpu = { version = "24", default-features = false, features = ["dx12", "wgsl"] }
 tray-icon = "0.27"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -18,6 +20,8 @@ serde_json = "1"
 [patch.crates-io]
 # Keep tray window creation and teardown fixes local until upstream carries them.
 tray-icon = { path = "vendor/tray-icon" }
+# Let eframe select the ANGLE Direct3D backend for a Windows display.
+glutin = { path = "vendor/glutin" }
 
 [dependencies.windows]
 version = "0.58"

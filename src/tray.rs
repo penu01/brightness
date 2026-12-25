@@ -220,7 +220,7 @@ impl AppTray {
                 }
             })));
         });
-        let icon = build_sun_icon()?;
+        let icon = load_tray_icon()?;
 
         let item_toggle = MenuItem::new("Parlaklık Panelini Aç / Gizle", true, None);
         let item_refresh = MenuItem::new("Ekranları Yenile", true, None);
@@ -422,66 +422,17 @@ fn clear_event_handlers() {
     MENU_HANDLER.with(|slot| slot.take());
 }
 
-fn sun_shape_alpha(dx: f32, dy: f32) -> f32 {
-    let dist = (dx * dx + dy * dy).sqrt();
-    let angle = dy.atan2(dx);
-    let mut alpha = 0.0f32;
-
-    if (4.2..=6.6).contains(&dist) {
-        let outer = ((6.8 - dist) / 0.6).clamp(0.0, 1.0);
-        let inner = ((dist - 4.0) / 0.6).clamp(0.0, 1.0);
-        alpha = alpha.max(outer * inner);
+fn load_tray_icon() -> Result<Icon, String> {
+    // Windows selects the matching frame for the system tray's DPI.
+    if let Ok(icon) = Icon::from_resource(1, None) {
+        return Ok(icon);
     }
-
-    if (9.2..=13.8).contains(&dist) {
-        let sector = (angle * 4.0 / std::f32::consts::PI).round();
-        let ray_angle = sector * std::f32::consts::PI / 4.0;
-        let ang_diff = (angle - ray_angle).abs();
-        let perp = dist * ang_diff;
-        if perp <= 1.15 {
-            let edge = ((1.35 - perp) / 0.45).clamp(0.0, 1.0);
-            let tip = ((14.2 - dist) / 0.9).clamp(0.0, 1.0);
-            let inner = ((dist - 8.9) / 0.8).clamp(0.0, 1.0);
-            alpha = alpha.max(edge * tip * inner);
-        }
-    }
-
-    alpha
-}
-
-/// Crisp sun silhouette with a subtle dark edge for contrast on light taskbars.
-fn build_sun_icon() -> Result<Icon, String> {
-    const SIZE: usize = 32;
-    let mut rgba = vec![0u8; SIZE * SIZE * 4];
-    let center = (SIZE as f32 - 1.0) / 2.0;
-
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let shadow_alpha = sun_shape_alpha(x as f32 - center - 1.0, y as f32 - center - 1.0);
-            if shadow_alpha > 0.01 {
-                let idx = (y * SIZE + x) * 4;
-                rgba[idx] = 38;
-                rgba[idx + 1] = 38;
-                rgba[idx + 2] = 42;
-                rgba[idx + 3] = (shadow_alpha * 255.0).round() as u8;
-            }
-        }
-    }
-
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let alpha = sun_shape_alpha(x as f32 - center, y as f32 - center);
-            if alpha > 0.01 {
-                let idx = (y * SIZE + x) * 4;
-                rgba[idx] = 244;
-                rgba[idx + 1] = 246;
-                rgba[idx + 2] = 250;
-                rgba[idx + 3] = (alpha * 255.0).round() as u8;
-            }
-        }
-    }
-
-    Icon::from_rgba(rgba, SIZE as u32, SIZE as u32).map_err(|e| format!("İkon oluşturulamadı: {e}"))
+    let egui::IconData {
+        rgba,
+        width,
+        height,
+    } = crate::load_app_icon()?;
+    Icon::from_rgba(rgba, width, height).map_err(|error| format!("İkon oluşturulamadı: {error}"))
 }
 
 #[cfg(test)]
