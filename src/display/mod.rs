@@ -935,10 +935,17 @@ impl Worker {
     }
 
     fn flush_debounced_config(&mut self, force: bool) {
-        if let Some(since) = self.config_dirty_since {
-            if force || since.elapsed() >= CONFIG_SAVE_DEBOUNCE {
-                self.config_dirty_since = None;
-                self.config.flush_save();
+        if force
+            || self
+                .config_dirty_since
+                .is_some_and(|since| since.elapsed() >= CONFIG_SAVE_DEBOUNCE)
+        {
+            let previous_error = self.config.save_error();
+            self.config.flush_save();
+            // The store retains unsaved changes for the next write or explicit retry.
+            self.config_dirty_since = None;
+            if self.config.save_error() != previous_error {
+                (self.on_update)();
             }
         }
     }

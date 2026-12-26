@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::core::PCWSTR;
@@ -132,41 +132,52 @@ impl AppConfig {
         }
     }
 
-    /// Atomic save: write to a temp file then rename, so a crash never leaves a corrupt config.
-    pub fn save(&self) {
-        let Some(path) = Self::config_path() else {
-            return;
-        };
+    // Replace the existing JSON only after the temporary file is written.
+    fn save(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("Ayar klasörü oluşturulamadı: {error}"))?;
         }
-        let Ok(json) = serde_json::to_string_pretty(self) else {
-            return;
-        };
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|error| format!("Ayarlar JSON biçimine dönüştürülemedi: {error}"))?;
         let tmp = path.with_extension("json.tmp");
-        if fs::write(&tmp, json).is_err() || fs::rename(&tmp, &path).is_err() {
+        if let Err(error) = fs::write(&tmp, json).and_then(|()| fs::rename(&tmp, path)) {
             let _ = fs::remove_file(&tmp);
+            return Err(format!("Ayar dosyası kaydedilemedi: {error}"));
         }
+        Ok(())
     }
 }
 
-#[derive(Clone)]
 struct ConfigInner {
     cfg: AppConfig,
     persist: bool,
+    dirty: bool,
+    save_error: Option<String>,
 }
 
 #[derive(Clone)]
 pub struct ConfigStore {
     inner: Arc<Mutex<ConfigInner>>,
     io_lock: Arc<Mutex<()>>,
+    save_path: Option<PathBuf>,
 }
 
 impl ConfigStore {
     pub fn new(cfg: AppConfig) -> Self {
+        Self::with_path(cfg, AppConfig::config_path())
+    }
+
+    fn with_path(cfg: AppConfig, path: Option<PathBuf>) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(ConfigInner { cfg, persist: true })),
+            inner: Arc::new(Mutex::new(ConfigInner {
+                cfg,
+                persist: true,
+                dirty: false,
+                save_error: None,
+            })),
             io_lock: Arc::new(Mutex::new(())),
+            save_path: path,
         }
     }
 
@@ -176,8 +187,11 @@ impl ConfigStore {
             inner: Arc::new(Mutex::new(ConfigInner {
                 cfg,
                 persist: false,
+                dirty: false,
+                save_error: None,
             })),
             io_lock: Arc::new(Mutex::new(())),
+            save_path: None,
         }
     }
 
@@ -190,7 +204,16 @@ impl ConfigStore {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
+        guard.dirty = guard.persist;
         f(&mut guard.cfg)
+    }
+
+    pub fn save_error(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .save_error
+            .clone()
     }
 
     pub fn flush_save(&self) {
@@ -200,19 +223,22 @@ impl ConfigStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let to_save = {
-            let guard = match self.inner.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            if guard.persist {
-                Some(guard.cfg.clone())
-            } else {
-                None
+            let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !guard.dirty {
+                return;
             }
+            // An edit made while this snapshot is written marks the store dirty again.
+            guard.dirty = false;
+            guard.cfg.clone()
         };
-        if let Some(cfg) = to_save {
-            cfg.save();
-        }
+        let result = self
+            .save_path
+            .as_deref()
+            .ok_or_else(|| "APPDATA ortam değişkeni bulunamadı.".to_owned())
+            .and_then(|path| to_save.save(path));
+        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.dirty |= result.is_err();
+        guard.save_error = result.err();
     }
 
     pub fn update<R>(&self, f: impl FnOnce(&mut AppConfig) -> R) -> R {
@@ -350,6 +376,42 @@ fn finish_autostart_change(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_save_preserves_file_and_retries_latest_settings() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("dimkit-config-{}-{nonce}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.json");
+        let blocked_temp = path.with_extension("json.tmp");
+        let original = r#"{"sync_enabled":false}"#;
+        fs::write(&path, original).unwrap();
+        fs::create_dir(&blocked_temp).unwrap();
+
+        let store = ConfigStore::with_path(AppConfig::default(), Some(path.clone()));
+        store.update(|config| config.sync_enabled = true);
+        assert!(store.save_error().is_some());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert!(store.sync_enabled());
+
+        store.update_in_memory(|config| config.apply_on_release = true);
+        store.flush_save();
+        assert!(store.save_error().is_some());
+
+        fs::remove_dir(&blocked_temp).unwrap();
+        store.flush_save();
+        let saved: AppConfig = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(saved.sync_enabled);
+        assert!(saved.apply_on_release);
+        assert!(store.save_error().is_none());
+        assert!(!blocked_temp.exists());
+
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(&dir).unwrap();
+    }
 
     #[test]
     fn autostart_failure_restores_the_previous_checkmark() {

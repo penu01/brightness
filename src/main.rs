@@ -17,7 +17,9 @@ use std::cell::Cell;
 use std::process::ExitCode;
 use windows::core::PCWSTR;
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
-use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+use windows::Win32::UI::WindowsAndMessaging::{
+    MessageBoxW, MB_ICONERROR, MB_OK, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE,
+};
 
 const WINDOW_TITLE: &str = "DimKit — Parlaklık Kontrolü";
 
@@ -131,15 +133,20 @@ fn load_app_icon() -> Result<egui::IconData, String> {
 }
 
 fn show_error_dialog(message: &str) {
+    show_message_box(message, MB_OK | MB_ICONERROR);
+}
+
+fn show_message_box(message: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
     let message: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
     let title: Vec<u16> = "DimKit".encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: Both UTF-16 buffers are null-terminated and live throughout the call.
     unsafe {
-        let _ = MessageBoxW(
+        MessageBoxW(
             None,
             PCWSTR(message.as_ptr()),
             PCWSTR(title.as_ptr()),
-            MB_OK | MB_ICONERROR,
-        );
+            style,
+        )
     }
 }
 

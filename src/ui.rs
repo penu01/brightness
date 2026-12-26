@@ -1,3 +1,6 @@
+mod appearance;
+
+use self::appearance::Appearance;
 use crate::config::{self, AppConfig, BrightnessRange, ConfigStore};
 use crate::display::{BackendKind, DisplayController, MonitorState, SharedDisplayState};
 use crate::tray::{AppTray, TrayAction};
@@ -13,22 +16,14 @@ use windows::Win32::Foundation::{POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
-
-// Windows 11 Fluent Dark palette (matches native Quick Settings / Twinkle Tray)
-const FLYOUT_BG: Color32 = Color32::from_rgb(31, 31, 31);
-const FLYOUT_BORDER: Color32 = Color32::from_rgb(62, 62, 66);
-const FOOTER_BG: Color32 = Color32::from_rgb(24, 24, 24);
-const SURFACE_HOVER: Color32 = Color32::from_rgb(48, 48, 52);
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(245, 245, 245);
-const TEXT_SECONDARY: Color32 = Color32::from_rgb(158, 158, 166);
-const ACCENT_WIN11: Color32 = Color32::from_rgb(96, 205, 255);
-const ACCENT_ACTIVE_BG: Color32 = Color32::from_rgb(34, 62, 78);
-const WARN_BG: Color32 = Color32::from_rgb(54, 42, 22);
-const WARN_TEXT: Color32 = Color32::from_rgb(252, 211, 77);
+use windows::Win32::UI::WindowsAndMessaging::{IDRETRY, MB_ICONERROR, MB_RETRYCANCEL};
 
 pub const FLYOUT_WIDTH: f32 = 356.0;
 const MARGIN_FROM_EDGE: f32 = 12.0;
 const FOOTER_HEIGHT: f32 = 46.0;
+const ICON_BUTTON_SIZE: Vec2 = Vec2::new(24.0, 22.0);
+const LIMIT_FIELD_WIDTH: f32 = 34.0;
+const LIMIT_FIELD_MARGIN: Margin = Margin::symmetric(4, 2);
 const TRAY_RESTORE_WARNING: &str = "Sistem tepsisi simgesi yeniden eklenemedi";
 
 fn slider_commit_value(
@@ -174,22 +169,35 @@ impl LimitDrafts {
 fn limit_text_input(
     drafts: &mut LimitDrafts,
     ui: &mut egui::Ui,
-    field: egui::Id,
     monitor: &str,
+    monitor_name: &str,
     kind: LimitKind,
     bound: LimitBound,
     range: BrightnessRange,
 ) -> Option<BrightnessRange> {
+    let field = kind.field(monitor, bound);
     let mut text = drafts.text(field, bound.value(range));
     let response = ui.add(
         egui::TextEdit::singleline(&mut text)
             .id(field)
-            .desired_width(34.0)
+            .desired_width(LIMIT_FIELD_WIDTH)
+            .margin(LIMIT_FIELD_MARGIN)
             .horizontal_align(Align::Center),
     ).on_hover_text(match bound {
         LimitBound::Min => "Alt sınır (%)",
         LimitBound::Max => "Üst sınır (%)",
     });
+    let metric = match kind {
+        LimitKind::Brightness => "Parlaklık",
+        LimitKind::Contrast => "Kontrast",
+    };
+    let limit = match bound {
+        LimitBound::Min => "alt sınırı",
+        LimitBound::Max => "üst sınırı",
+    };
+    let label = format!("{metric} {limit} (%) — {monitor_name}");
+    set_accessible_label(&response, &label);
+    focus_outline(ui, &response);
     if response.has_focus() || response.changed() {
         drafts.identify(field, monitor, kind, bound);
     }
@@ -260,12 +268,12 @@ fn commit_monitor_limit(
     if limit == kind.range(config, monitor) {
         return;
     }
-    let saved = config.update(|config| match kind {
+    let updated = config.update(|config| match kind {
         LimitKind::Brightness => config.set_range_for(monitor, limit.min, limit.max),
         LimitKind::Contrast => config.set_contrast_range_for(monitor, limit.min, limit.max),
     });
     if let Some(current) = current {
-        let clamped = saved.clamp(current);
+        let clamped = updated.clamp(current);
         if clamped != current {
             apply(clamped);
         }
@@ -315,6 +323,7 @@ impl UiController {
 
 pub struct DimKitApp {
     window_title: String,
+    appearance: Appearance,
     controller: UiController,
     tray: Option<AppTray>,
     config: ConfigStore,
@@ -351,7 +360,9 @@ impl DimKitApp {
         start_minimized: bool,
         show_listener: crate::single_instance::ShowListenerStarter,
     ) -> Self {
-        apply_win11_theme(&cc.egui_ctx);
+        appearance::load_system_font(&cc.egui_ctx);
+        let appearance = Appearance::system(&cc.egui_ctx);
+        appearance.apply(&cc.egui_ctx);
 
         let config = ConfigStore::new(AppConfig::load());
         let window_visible = Arc::new(AtomicBool::new(!start_minimized));
@@ -417,6 +428,7 @@ impl DimKitApp {
 
         Self {
             window_title,
+            appearance,
             controller: UiController::Live(controller),
             tray,
             config,
@@ -474,6 +486,9 @@ impl DimKitApp {
             };
             let settings_rows = monitors.iter().filter(|m| m.target_verified).count() as f32;
             h += 76.0 + (settings_rows * 106.0) + (contrast_rows * 24.0) + feedback_rows;
+        }
+        if self.config.save_error().is_some() {
+            h += 30.0;
         }
         (h + FOOTER_HEIGHT).max(124.0)
     }
@@ -620,12 +635,11 @@ impl DimKitApp {
         monitor: &MonitorState,
         kind: LimitKind,
         bound: LimitBound,
-    ) {
-        let field = kind.field(&monitor.id, bound);
+    ) -> Option<BrightnessRange> {
         let range = kind.range(&self.config, &monitor.id);
-        if let Some(limit) = limit_text_input(&mut self.limit_drafts, ui, field, &monitor.id, kind, bound, range) {
-            self.apply_monitor_limit(monitor, kind, limit);
-        }
+        limit_text_input(
+            &mut self.limit_drafts, ui, &monitor.id, &monitor.friendly_name, kind, bound, range,
+        )
     }
 
     fn render_limit_controls(
@@ -635,41 +649,69 @@ impl DimKitApp {
         kind: LimitKind,
     ) {
         let range = kind.range(&self.config, &monitor.id);
-        let reset_hint = match kind {
-            LimitKind::Brightness => "Parlaklık sınırını 0–100% olarak sıfırla",
-            LimitKind::Contrast => "Kontrast sınırını 0–100% olarak sıfırla",
-        };
-        if range.is_custom()
-            && simple_icon_button(ui, SimpleIcon::Reset, TEXT_SECONDARY)
-                .on_hover_text(reset_hint)
-                .clicked()
-        {
-            for bound in [LimitBound::Min, LimitBound::Max] {
-                self.limit_drafts.cancel(kind.field(&monitor.id, bound));
-            }
-            self.apply_monitor_limit(monitor, kind, BrightnessRange::default());
-        }
-        self.render_limit_field(ui, monitor, kind, LimitBound::Max);
-        ui.label(RichText::new("–").size(11.0).color(TEXT_SECONDARY));
-        self.render_limit_field(ui, monitor, kind, LimitBound::Min);
+        let colors = self.appearance.palette;
         let label = match kind {
             LimitKind::Brightness if monitor.contrast.is_some() => "Parlaklık:",
             LimitKind::Brightness => "Sınır:",
             LimitKind::Contrast => "Kontrast:",
         };
-        ui.label(RichText::new(label).size(11.0).color(TEXT_SECONDARY));
+        let measure = |text: &str| {
+            ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(11.0), colors.secondary)
+        };
+        let label = measure(label);
+        let dash = measure("–");
+        let spacing = ui.spacing().item_spacing.x;
+        let mut width = label.size().x + dash.size().x
+            + 2.0 * (LIMIT_FIELD_WIDTH + LIMIT_FIELD_MARGIN.sum().x) + 3.0 * spacing;
+        if range.is_custom() {
+            width += ICON_BUTTON_SIZE.x + spacing;
+        }
+        let reset_hint = match kind {
+            LimitKind::Brightness => "Parlaklık sınırını 0–100% olarak sıfırla",
+            LimitKind::Contrast => "Kontrast sınırını 0–100% olarak sıfırla",
+        };
+        right_aligned_row(ui, width, |ui| {
+            ui.label(label);
+            let min = self.render_limit_field(ui, monitor, kind, LimitBound::Min);
+            ui.label(dash);
+            let max = self.render_limit_field(ui, monitor, kind, LimitBound::Max);
+            if range.is_custom()
+                && simple_icon_button(
+                    ui, SimpleIcon::Reset, colors.secondary,
+                    &format!("{reset_hint} — {}", monitor.friendly_name), None,
+                ).clicked()
+            {
+                for bound in [LimitBound::Min, LimitBound::Max] {
+                    self.limit_drafts.cancel(kind.field(&monitor.id, bound));
+                }
+                self.apply_monitor_limit(monitor, kind, BrightnessRange::default());
+            } else {
+                for limit in [max, min].into_iter().flatten() {
+                    self.apply_monitor_limit(monitor, kind, limit);
+                }
+            }
+        });
     }
 }
 
 impl eframe::App for DimKitApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [31.0 / 255.0, 31.0 / 255.0, 31.0 / 255.0, 1.0]
+        self.appearance.palette.panel.to_normalized_gamma_f32()
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.commit_limit_drafts(&self.controller.snapshot().monitors);
         self.tray = None;
         self.controller.shutdown();
+        while let Some(error) = self.config.save_error() {
+            let message = format!(
+                "{error}\n\nKaydedilmemiş ayarları yeniden kaydetmeyi deneyin. İptal ederseniz DimKit bu değişiklikleri kaydetmeden kapanır."
+            );
+            if crate::show_message_box(&message, MB_RETRYCANCEL | MB_ICONERROR) != IDRETRY {
+                break;
+            }
+            self.config.flush_save();
+        }
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -681,6 +723,14 @@ impl DimKitApp {
     fn update_ui(&mut self, ctx: &egui::Context) {
         if self.exiting {
             return;
+        }
+
+        if self.controller.is_live() {
+            let appearance = Appearance::system(ctx);
+            if self.appearance != appearance {
+                appearance.apply(ctx);
+                self.appearance = appearance;
+            }
         }
 
         // Escape wins over every path that can flush drafts, including native
@@ -837,7 +887,7 @@ impl DimKitApp {
             let mut limit = None;
             egui::CentralPanel::default().show(ctx, |ui| {
                 limit = limit_text_input(&mut self.limit_drafts, ui,
-                    LimitKind::Brightness.field("panel", LimitBound::Max), "panel",
+                    "panel", "panel",
                     LimitKind::Brightness, LimitBound::Max, range);
             });
             if let Some(limit) = limit {
@@ -847,17 +897,32 @@ impl DimKitApp {
             }
             return;
         }
+        let colors = self.appearance.palette;
+        let save_error = self.config.save_error();
         egui::CentralPanel::default()
             .frame(Frame::NONE)
             .show(ctx, |ui| {
                 Frame::new()
-                    .fill(FLYOUT_BG)
-                    .stroke(Stroke::new(1.0_f32, FLYOUT_BORDER))
+                    .fill(colors.panel)
+                    .stroke(Stroke::new(1.0_f32, colors.border))
                     .corner_radius(CornerRadius::ZERO)
                     .inner_margin(Margin::same(0))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.set_height(ui.available_height());
+
+                        if let Some(error) = &save_error {
+                            ui.horizontal(|ui| {
+                                ui.add_space(12.0);
+                                ui.label(RichText::new("Ayarlar kaydedilemedi").color(colors.warning))
+                                    .on_hover_text(error);
+                                let retry = ui.button("Yeniden dene");
+                                focus_outline(ui, &retry);
+                                if retry.clicked() {
+                                    self.config.flush_save();
+                                }
+                            });
+                        }
 
                         // Keep the action bar visible while the monitor controls scroll.
                         let body_height = (ui.available_height() - FOOTER_HEIGHT).max(1.0);
@@ -879,13 +944,15 @@ impl DimKitApp {
                                                 "Aktif ekran bulunamadı."
                                             };
                                             ui.label(
-                                                RichText::new(msg).color(TEXT_SECONDARY).size(13.0),
+                                                RichText::new(msg).color(colors.secondary).size(13.0),
                                             );
                                         });
                                         ui.add_space(12.0);
                                     } else {
                                         for (idx, monitor) in state.monitors.iter().enumerate() {
-                                            self.render_monitor_row(ui, monitor, &state.monitors);
+                                            ui.push_id(("display", &monitor.id), |ui| {
+                                                self.render_monitor_row(ui, monitor, &state.monitors);
+                                            });
                                             if idx + 1 < state.monitors.len() {
                                                 ui.add_space(8.0);
                                             }
@@ -900,15 +967,14 @@ impl DimKitApp {
                                         ui.add_space(6.0);
 
                                         let mut auto = self.autostart.load(Ordering::SeqCst);
-                                        if ui
-                                            .checkbox(
+                                        let autostart = flyout_checkbox(ui,
                                                 &mut auto,
                                                 RichText::new("Windows ile otomatik başlat")
                                                     .size(12.0)
-                                                    .color(TEXT_PRIMARY),
-                                            )
-                                            .changed()
-                                        {
+                                                    .color(colors.text),
+                                        );
+                                        focus_outline(ui, &autostart);
+                                        if autostart.changed() {
                                             self.feedback_msg = config::change_autostart(&self.autostart, auto, |checked| {
                                                 if let Some(tray) = &self.tray {
                                                     tray.set_autostart_checked(checked);
@@ -917,18 +983,17 @@ impl DimKitApp {
                                         }
 
                                         let mut on_release = self.config.apply_on_release();
-                                        if ui
-                                            .checkbox(
+                                        let apply_on_release = flyout_checkbox(ui,
                                                 &mut on_release,
                                                 RichText::new("Sürüklemeyi bırakınca uygula")
                                                     .size(12.0)
-                                                    .color(TEXT_PRIMARY),
+                                                    .color(colors.text),
                                             )
                                             .on_hover_text(
                                                 "Açıkken parlaklık ve kontrast yalnızca kaydırıcıyı bıraktığınızda monitöre gönderilir",
-                                            )
-                                            .changed()
-                                        {
+                                            );
+                                        focus_outline(ui, &apply_on_release);
+                                        if apply_on_release.changed() {
                                             self.config.update(|c| c.apply_on_release = on_release);
                                             if !on_release {
                                                 self.pending_brightness.clear();
@@ -937,110 +1002,111 @@ impl DimKitApp {
                                         }
 
                                         for m in state.monitors.iter().filter(|m| m.target_verified) {
-                                            ui.add_space(4.0);
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    RichText::new(&m.friendly_name)
-                                                        .size(11.5)
-                                                        .strong()
-                                                        .color(TEXT_PRIMARY),
-                                                );
-                                                ui.with_layout(
-                                                    Layout::right_to_left(Align::Center),
-                                                    |ui| self.render_limit_controls(ui, m, LimitKind::Brightness),
-                                                );
-                                            });
-
-                                            if m.contrast.is_some() {
+                                            ui.push_id(("settings", &m.id), |ui| {
+                                                ui.add_space(4.0);
                                                 ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        RichText::new(&m.friendly_name)
+                                                            .size(11.5)
+                                                            .strong()
+                                                            .color(colors.text),
+                                                    );
+                                                    self.render_limit_controls(ui, m, LimitKind::Brightness);
+                                                });
+
+                                                if m.contrast.is_some() {
+                                                    ui.horizontal(|ui| {
+                                                    self.render_limit_controls(ui, m, LimitKind::Contrast);
+                                                    });
+                                                }
+
+                                                let mut sw = m.software_mode;
+                                                let software_dimming = flyout_checkbox(ui,
+                                                        &mut sw,
+                                                        RichText::new("Yazılım karartma (ELMB vb.)")
+                                                            .size(11.0)
+                                                            .color(colors.secondary),
+                                                );
+                                                set_accessible_label(
+                                                    &software_dimming, &format!("Yazılım karartma — {}", m.friendly_name),
+                                                );
+                                                focus_outline(ui, &software_dimming);
+                                                if software_dimming.changed() {
+                                                    self.controller.set_software_mode(&m.id, sw);
+                                                }
+
+                                                let mut boost = m.software_boost;
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        RichText::new("Yazılım artırma (deneysel):")
+                                                            .size(11.0)
+                                                            .color(if boost > 0 {
+                                                                colors.accent
+                                                            } else {
+                                                                colors.secondary
+                                                            }),
+                                                    )
+                                                    .on_hover_text(
+                                                        "Gamma eğrisiyle orta tonları görsel olarak aydınlatır; panelin gerçek maksimum parlaklığını (nit) artırmaz.",
+                                                    );
+
                                                     ui.with_layout(
                                                         Layout::right_to_left(Align::Center),
-                                                        |ui| self.render_limit_controls(ui, m, LimitKind::Contrast),
+                                                        |ui| {
+                                                            if boost > 0
+                                                                && simple_icon_button(
+                                                                    ui,
+                                                                    SimpleIcon::Reset,
+                                                                    colors.secondary,
+                                                                    &format!("Yazılım artırmayı kapat — {}", m.friendly_name),
+                                                                    None,
+                                                                )
+                                                                    .clicked()
+                                                            {
+                                                                boost = 0;
+                                                                self.controller
+                                                                    .set_software_boost(&m.id, 0);
+                                                            }
+
+                                                            let label_txt = if boost == 0 {
+                                                                "Kapalı".to_string()
+                                                            } else {
+                                                                format!("+{boost}")
+                                                            };
+                                                            ui.label(
+                                                                RichText::new(label_txt)
+                                                                    .size(11.0)
+                                                                    .color(if boost > 0 {
+                                                                        colors.accent
+                                                                    } else {
+                                                                        colors.secondary
+                                                                    }),
+                                                            );
+                                                            ui.spacing_mut().slider_width = 76.0;
+                                                            let b_resp = monitor_slider(
+                                                                ui,
+                                                                egui::Slider::new(
+                                                                    &mut boost,
+                                                                    0..=crate::display::gamma::MAX_BOOST_LEVEL,
+                                                                )
+                                                                .show_value(false)
+                                                                .trailing_fill(true),
+                                                                true,
+                                                                &format!("Yazılım artırma (deneysel) — {}", m.friendly_name),
+                                                            );
+                                                            if b_resp.changed() {
+                                                                self.controller
+                                                                    .set_software_boost(&m.id, boost);
+                                                            }
+                                                        },
                                                     );
                                                 });
-                                            }
-
-                                            let mut sw = m.software_mode;
-                                            if ui
-                                                .checkbox(
-                                                    &mut sw,
-                                                    RichText::new("Yazılım karartma (ELMB vb.)")
-                                                        .size(11.0)
-                                                        .color(TEXT_SECONDARY),
-                                                )
-                                                .changed()
-                                            {
-                                                self.controller.set_software_mode(&m.id, sw);
-                                            }
-
-                                            let mut boost = m.software_boost;
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    RichText::new("Yazılım artırma (deneysel):")
-                                                        .size(11.0)
-                                                        .color(if boost > 0 {
-                                                            ACCENT_WIN11
-                                                        } else {
-                                                            TEXT_SECONDARY
-                                                        }),
-                                                )
-                                                .on_hover_text(
-                                                    "Gamma eğrisiyle orta tonları görsel olarak aydınlatır; panelin gerçek maksimum parlaklığını (nit) artırmaz.",
-                                                );
-
-                                                ui.with_layout(
-                                                    Layout::right_to_left(Align::Center),
-                                                    |ui| {
-                                                        if boost > 0
-                                                            && simple_icon_button(
-                                                                ui,
-                                                                SimpleIcon::Reset,
-                                                                TEXT_SECONDARY,
-                                                            )
-                                                                .on_hover_text("Yazılım artırmayı kapat (0)")
-                                                                .clicked()
-                                                        {
-                                                            boost = 0;
-                                                            self.controller
-                                                                .set_software_boost(&m.id, 0);
-                                                        }
-
-                                                        let label_txt = if boost == 0 {
-                                                            "Kapalı".to_string()
-                                                        } else {
-                                                            format!("+{boost}")
-                                                        };
-                                                        ui.label(
-                                                            RichText::new(label_txt)
-                                                                .size(11.0)
-                                                                .color(if boost > 0 {
-                                                                    ACCENT_WIN11
-                                                                } else {
-                                                                    TEXT_SECONDARY
-                                                                }),
-                                                        );
-
-                                                        ui.spacing_mut().slider_width = 76.0;
-                                                        let b_resp = ui.add(
-                                                            egui::Slider::new(
-                                                                &mut boost,
-                                                                0..=crate::display::gamma::MAX_BOOST_LEVEL,
-                                                            )
-                                                            .show_value(false)
-                                                            .trailing_fill(true),
-                                                        );
-                                                        if b_resp.changed() {
-                                                            self.controller
-                                                                .set_software_boost(&m.id, boost);
-                                                        }
-                                                    },
-                                                );
                                             });
                                         }
 
                                         if let Some(msg) = &self.feedback_msg {
                                             ui.label(
-                                                RichText::new(msg).size(11.0).color(WARN_TEXT),
+                                                RichText::new(msg).size(11.0).color(colors.warning),
                                             );
                                         }
                                     }
@@ -1050,8 +1116,8 @@ impl DimKitApp {
                         // Bottom Windows 11-style compact action bar
                         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                             Frame::new()
-                                .fill(FOOTER_BG)
-                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(44, 44, 48)))
+                                .fill(colors.footer)
+                                .stroke(Stroke::new(1.0_f32, colors.border))
                                 .corner_radius(CornerRadius::ZERO)
                                 .inner_margin(Margin::symmetric(12, 8))
                                 .show(ui, |ui| {
@@ -1066,20 +1132,20 @@ impl DimKitApp {
                                             })
                                             .size(11.5)
                                             .color(if sync_on {
-                                                ACCENT_WIN11
+                                                colors.accent
                                             } else {
-                                                TEXT_SECONDARY
+                                                colors.secondary
                                             }),
                                         )
                                         .fill(if sync_on {
-                                            ACCENT_ACTIVE_BG
+                                            colors.active
                                         } else {
                                             Color32::TRANSPARENT
                                         })
                                         .stroke(Stroke::new(
                                             1.0_f32,
                                             if sync_on {
-                                                ACCENT_WIN11.gamma_multiply(0.45)
+                                                colors.accent.gamma_multiply(0.45)
                                             } else {
                                                 Color32::TRANSPARENT
                                             },
@@ -1092,74 +1158,73 @@ impl DimKitApp {
                                                 SimpleIcon::Link,
                                                 13.0,
                                                 if sync_on {
-                                                    ACCENT_WIN11
+                                                    colors.accent
                                                 } else {
-                                                    TEXT_SECONDARY
+                                                    colors.secondary
                                                 },
                                             );
-                                            if ui
-                                            .add(sync_btn)
-                                            .on_hover_text("Tüm ekranların parlaklığını birlikte ayarla")
-                                            .clicked()
-                                            {
+                                            let sync = ui.add(sync_btn)
+                                                .on_hover_text("Tüm ekranların parlaklığını birlikte ayarla");
+                                            sync.widget_info(|| egui::WidgetInfo::selected(
+                                                egui::WidgetType::Button, sync.enabled(), sync_on,
+                                                "Ekran parlaklığını senkronize et",
+                                            ));
+                                            focus_outline(ui, &sync);
+                                            if sync.clicked() {
                                                 self.config
                                                     .update(|c| c.sync_enabled = !c.sync_enabled);
                                             }
                                         });
 
                                         // Right-aligned utility icons
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                // Exit icon button (custom vector power symbol)
-                                                if power_icon_button(ui)
-                                                    .on_hover_text("DimKit'den Çık")
-                                                    .clicked()
-                                                {
-                                                    self.perform_clean_exit(ctx);
-                                                }
-
-                                                // Settings gear toggle
-                                                if simple_icon_button(
+                                        let tools_width = 3.0 * ICON_BUTTON_SIZE.x
+                                            + 2.0 * ui.spacing().item_spacing.x;
+                                        right_aligned_row(ui, tools_width, |ui| {
+                                            let refresh = ui.add_enabled_ui(!state.scanning, |ui| {
+                                                simple_icon_button(
                                                     ui,
-                                                    SimpleIcon::Gear,
-                                                    if self.show_settings {
-                                                        ACCENT_WIN11
-                                                    } else {
-                                                        TEXT_SECONDARY
-                                                    },
+                                                    SimpleIcon::Refresh,
+                                                    colors.secondary,
+                                                    "Ekranları yeniden tara",
+                                                    None,
                                                 )
-                                                    .on_hover_text("Ayarlar")
-                                                    .clicked()
-                                                {
-                                                    if self.show_settings {
-                                                        self.commit_limit_drafts(&state.monitors);
-                                                    }
-                                                    self.show_settings = !self.show_settings;
-                                                }
+                                            }).inner;
+                                            if refresh.clicked() {
+                                                self.controller.refresh();
+                                            }
 
-                                                // Refresh button
-                                                if ui
-                                                    .add_enabled_ui(!state.scanning, |ui| {
-                                                        simple_icon_button(
-                                                            ui,
-                                                            SimpleIcon::Refresh,
-                                                            TEXT_SECONDARY,
-                                                        )
-                                                    })
-                                                    .inner
-                                                    .on_hover_text("Ekranları Yeniden Tara")
-                                                    .clicked()
-                                                {
-                                                    self.controller.refresh();
+                                            // Settings gear toggle
+                                            if simple_icon_button(
+                                                ui,
+                                                SimpleIcon::Gear,
+                                                if self.show_settings {
+                                                    colors.accent
+                                                } else {
+                                                    colors.secondary
+                                                },
+                                                "Ayarlar",
+                                                Some(self.show_settings),
+                                            )
+                                                .clicked()
+                                            {
+                                                if self.show_settings {
+                                                    self.commit_limit_drafts(&state.monitors);
                                                 }
-                                            },
-                                        );
+                                                self.show_settings = !self.show_settings;
+                                            }
+
+                                            if power_icon_button(ui).clicked() {
+                                                self.perform_clean_exit(ctx);
+                                            }
+                                        });
                                     });
                                 });
                         });
                     });
             });
+        if self.config.save_error() != save_error {
+            ctx.request_repaint();
+        }
     }
 
     fn render_monitor_row(
@@ -1179,6 +1244,7 @@ impl DimKitApp {
             .unwrap_or(monitor.brightness);
         let mut val = range.clamp(initial_val);
         let is_pending_b = self.pending_brightness.contains_key(&monitor.id);
+        let colors = self.appearance.palette;
 
         ui.vertical(|ui| {
             // Top label row: Icon + Monitor Name + subtle mode tag + optional limit badge + large percentage
@@ -1191,13 +1257,13 @@ impl DimKitApp {
                         SimpleIcon::Monitor
                     },
                     14.0,
-                    TEXT_PRIMARY,
+                    colors.text,
                 );
                 ui.label(
                     RichText::new(&monitor.friendly_name)
                         .font(FontId::proportional(13.5))
                         .strong()
-                        .color(TEXT_PRIMARY),
+                        .color(colors.text),
                 );
 
                 let tag = match monitor.backend {
@@ -1206,13 +1272,13 @@ impl DimKitApp {
                     BackendKind::SoftwareGamma => "Yazılım",
                     BackendKind::Unavailable => "Kapalı",
                 };
-                ui.label(RichText::new(tag).size(10.5).color(TEXT_SECONDARY));
+                ui.label(RichText::new(tag).size(10.5).color(colors.secondary));
 
                 if range.is_custom() {
                     ui.label(
                         RichText::new(format!("[{}–{}%]", range.min, range.max))
                             .size(10.0)
-                            .color(ACCENT_WIN11),
+                            .color(colors.accent),
                     );
                 }
 
@@ -1220,7 +1286,7 @@ impl DimKitApp {
                     ui.label(
                         RichText::new(format!("+{}", monitor.software_boost))
                             .size(10.0)
-                            .color(ACCENT_WIN11),
+                            .color(colors.accent),
                     )
                     .on_hover_text(
                         "Deneysel yazılım parlaklık artırma etkin (gamma orta ton yükseltme)",
@@ -1237,11 +1303,11 @@ impl DimKitApp {
                         .font(FontId::proportional(17.0))
                         .strong()
                         .color(if !controllable {
-                            TEXT_SECONDARY
+                            self.appearance.disabled_text()
                         } else if is_pending_b {
-                            ACCENT_WIN11
+                            colors.accent
                         } else {
-                            TEXT_PRIMARY
+                            colors.text
                         }),
                     );
                 });
@@ -1251,7 +1317,7 @@ impl DimKitApp {
 
             // Clean full-width Windows 11-style brightness slider respecting custom [min..=max]
             ui.horizontal(|ui| {
-                draw_simple_icon(ui, SimpleIcon::Sun, 14.0, TEXT_SECONDARY)
+                draw_simple_icon(ui, SimpleIcon::Sun, 14.0, colors.secondary)
                     .on_hover_text("Parlaklık");
                 ui.add_space(4.0);
                 ui.spacing_mut().slider_width = (ui.available_width() - 4.0).max(160.0);
@@ -1260,7 +1326,9 @@ impl DimKitApp {
                     .show_value(false)
                     .trailing_fill(true);
 
-                let response = ui.add_enabled(controllable, slider);
+                let response = monitor_slider(
+                    ui, slider, controllable, &format!("Parlaklık (%) — {}", monitor.friendly_name),
+                );
                 if let Some(value) = slider_commit_value(
                     &response,
                     apply_on_release,
@@ -1285,7 +1353,7 @@ impl DimKitApp {
                 let is_pending_c = self.pending_contrast.contains_key(&monitor.id);
 
                 ui.horizontal(|ui| {
-                    draw_contrast_icon(ui, 13.5, TEXT_SECONDARY)
+                    draw_contrast_icon(ui, 13.5, colors.secondary)
                         .on_hover_text("Kontrast (DDC/CI VCP 0x12)");
                     ui.add_space(4.0);
                     let right_reserve = if c_range.is_custom() { 78.0 } else { 34.0 };
@@ -1296,7 +1364,9 @@ impl DimKitApp {
                         .show_value(false)
                         .trailing_fill(true);
 
-                    let response = ui.add(c_slider);
+                    let response = monitor_slider(
+                        ui, c_slider, true, &format!("Kontrast (%) — {}", monitor.friendly_name),
+                    );
                     if let Some(value) = slider_commit_value(
                         &response,
                         apply_on_release,
@@ -1310,16 +1380,16 @@ impl DimKitApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(RichText::new(format!("{c_val}")).size(12.5).strong().color(
                             if is_pending_c {
-                                ACCENT_WIN11
+                                colors.accent
                             } else {
-                                TEXT_SECONDARY
+                                colors.secondary
                             },
                         ));
                         if c_range.is_custom() {
                             ui.label(
                                 RichText::new(format!("[{}–{}%]", c_range.min, c_range.max))
                                     .size(9.5)
-                                    .color(ACCENT_WIN11),
+                                    .color(colors.accent),
                             );
                         }
                     });
@@ -1330,13 +1400,13 @@ impl DimKitApp {
             if let Some(note) = &monitor.status_note {
                 ui.add_space(4.0);
                 Frame::new()
-                    .fill(WARN_BG)
+                    .fill(colors.warning_background)
                     .corner_radius(CornerRadius::same(6))
                     .inner_margin(Margin::symmetric(8, 4))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            draw_simple_icon(ui, SimpleIcon::Warning, 12.0, WARN_TEXT);
-                            ui.label(RichText::new(note).size(10.5).color(WARN_TEXT));
+                            draw_simple_icon(ui, SimpleIcon::Warning, 12.0, colors.warning);
+                            ui.label(RichText::new(note).size(10.5).color(colors.warning));
                         });
                     });
             }
@@ -1369,17 +1439,92 @@ fn draw_simple_icon(
     response
 }
 
-fn simple_icon_button(ui: &mut egui::Ui, icon: SimpleIcon, color: Color32) -> egui::Response {
-    let size = Vec2::new(24.0, 22.0);
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+fn monitor_slider(
+    ui: &mut egui::Ui,
+    slider: egui::Slider<'_>,
+    enabled: bool,
+    label: &str,
+) -> egui::Response {
+    let response = ui.add_enabled(enabled, slider);
+    set_accessible_label(&response, label);
+    focus_outline_at(ui, &response, response.rect.expand(2.0));
+    response
+}
+
+fn flyout_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: RichText) -> egui::Response {
+    ui.scope(|ui| {
+        // A slider can use the foreground for its track. A checkbox needs a
+        // contrasting background so its checkmark remains visible.
+        let visuals = ui.visuals_mut();
+        let background = visuals.panel_fill;
+        let border = Stroke::new(1.0_f32, visuals.text_color());
+        for state in [&mut visuals.widgets.inactive, &mut visuals.widgets.hovered, &mut visuals.widgets.active] {
+            state.bg_fill = background;
+            state.bg_stroke = border;
+        }
+        ui.checkbox(checked, label)
+    }).inner
+}
+
+fn set_accessible_label(response: &egui::Response, label: &str) {
+    // Keep the slider's range and the text editor's selection information.
+    response.ctx.accesskit_node_builder(response.id, |node| node.set_label(label));
+}
+
+fn focus_outline(ui: &egui::Ui, response: &egui::Response) {
+    focus_outline_at(ui, response, response.rect.shrink(1.0));
+}
+
+fn focus_outline_at(ui: &egui::Ui, response: &egui::Response, rect: egui::Rect) {
+    if response.gained_focus() && !response.is_pointer_button_down_on() {
+        ui.scroll_to_rect(rect, None);
+    }
+    if response.has_focus() && ui.is_rect_visible(rect) {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(4),
+            Stroke::new(2.0_f32, ui.visuals().text_color()),
+            egui::StrokeKind::Middle,
+        );
+    }
+}
+
+fn right_aligned_row(ui: &mut egui::Ui, width: f32, contents: impl FnOnce(&mut egui::Ui)) {
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(width, ICON_BUTTON_SIZE.y),
+            Layout::left_to_right(Align::Center),
+            contents,
+        );
+    });
+}
+
+fn simple_icon_button(
+    ui: &mut egui::Ui,
+    icon: SimpleIcon,
+    color: Color32,
+    label: &str,
+    expanded: Option<bool>,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(ICON_BUTTON_SIZE, egui::Sense::click());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         if response.hovered() || response.is_pointer_button_down_on() {
-            painter.rect_filled(rect, CornerRadius::same(5), SURFACE_HOVER);
+            painter.rect_filled(rect, CornerRadius::same(5), ui.visuals().faint_bg_color);
         }
         paint_simple_icon(painter, rect.shrink(4.0), icon, color);
     }
-    response
+    response.widget_info(|| match expanded {
+        Some(expanded) => egui::WidgetInfo::selected(egui::WidgetType::Button, response.enabled(), expanded, label),
+        None => egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), label),
+    });
+    if let Some(expanded) = expanded {
+        response.ctx.accesskit_node_builder(response.id, |node| {
+            node.set_expanded(expanded);
+        });
+    }
+    focus_outline(ui, &response);
+    response.on_hover_text(label)
 }
 
 fn paint_simple_icon(painter: &egui::Painter, rect: egui::Rect, icon: SimpleIcon, color: Color32) {
@@ -1545,18 +1690,17 @@ fn draw_contrast_icon(ui: &mut egui::Ui, size: f32, color: Color32) -> egui::Res
 /// Draws a clickable Windows 11-style power/exit icon button using vector primitives
 /// (open top arc + vertical stem) so it never renders as a missing-glyph box.
 fn power_icon_button(ui: &mut egui::Ui) -> egui::Response {
-    let size = Vec2::new(24.0, 22.0);
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(ICON_BUTTON_SIZE, egui::Sense::click());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         if response.hovered() || response.is_pointer_button_down_on() {
-            painter.rect_filled(rect, CornerRadius::same(5), SURFACE_HOVER);
+            painter.rect_filled(rect, CornerRadius::same(5), ui.visuals().faint_bg_color);
         }
 
         let color = if response.hovered() || response.is_pointer_button_down_on() {
-            TEXT_PRIMARY
+            ui.visuals().text_color()
         } else {
-            TEXT_SECONDARY
+            ui.visuals().weak_text_color()
         };
         let stroke = Stroke::new(1.5_f32, color);
         let center = rect.center() + Vec2::new(0.0, 0.5);
@@ -1584,7 +1728,10 @@ fn power_icon_button(ui: &mut egui::Ui) -> egui::Response {
             stroke,
         );
     }
-    response
+    let label = "DimKit'ten çık";
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), label));
+    focus_outline(ui, &response);
+    response.on_hover_text(label)
 }
 
 /// Calculates the bottom-right logical (x, y) position directly above the Windows taskbar.
@@ -1667,32 +1814,80 @@ fn flyout_rect(
     )
 }
 
-fn apply_win11_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = FLYOUT_BG;
-    visuals.window_fill = FLYOUT_BG;
-    visuals.selection.bg_fill = ACCENT_WIN11;
-    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_WIN11);
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(78, 78, 84);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.5_f32, TEXT_PRIMARY);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(96, 96, 102);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, ACCENT_WIN11);
-    visuals.widgets.active.bg_fill = ACCENT_WIN11;
-    visuals.widgets.active.fg_stroke = Stroke::new(2.0_f32, Color32::WHITE);
-    visuals.slider_trailing_fill = true;
-
-    let mut style = (*ctx.style()).clone();
-    style.spacing.slider_rail_height = 5.0;
-    style.spacing.interact_size.y = 22.0;
-    // Disable multi-frame hover/slider animations so no delayed repaint timer can fire after SW_HIDE
-    style.animation_time = 0.0;
-    ctx.set_style(style);
-    ctx.set_visuals(visuals);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_button_exposes_expanded_state_and_activates_from_visible_focus() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut focused = false;
+        let mut activated = false;
+        let mut draw = |events| {
+            let input = egui::RawInput { events, ..Default::default() };
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let button = simple_icon_button(
+                        ui, SimpleIcon::Gear, Color32::WHITE, "Ayarlar", Some(true),
+                    );
+                    focused = button.has_focus();
+                    activated = button.clicked();
+                });
+            })
+        };
+        let initial = draw(vec![]);
+        let tabbed = draw(vec![pressed(Key::Tab)]);
+        let entered = draw(vec![pressed(Key::Enter)]);
+
+        let tree = initial.platform_output.accesskit_update.unwrap();
+        let (button_id, button) = tree.nodes.iter()
+            .find(|(_, node)| node.label() == Some("Ayarlar"))
+            .unwrap();
+        assert_eq!(button.role(), egui::accesskit::Role::Button);
+        assert_eq!(button.is_expanded(), Some(true));
+        assert_eq!(button.toggled(), Some(egui::accesskit::Toggled::True));
+        assert_eq!(tabbed.platform_output.accesskit_update.unwrap().focus, *button_id);
+        assert!(tabbed.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Rect(rect) if rect.stroke.width == 2.0 && rect.rect.size() == Vec2::new(22.0, 20.0)
+        )));
+        assert!(focused && activated);
+        assert!(entered.platform_output.events.iter().any(|event|
+            matches!(event, egui::output::OutputEvent::Clicked(_))
+        ));
+    }
+
+    #[test]
+    fn monitor_controls_keep_names_roles_and_values_in_the_accessibility_tree() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut drafts = LimitDrafts::default();
+        let mut brightness = 60_u32;
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                monitor_slider(
+                    ui, egui::Slider::new(&mut brightness, 20..=85).show_value(false),
+                    true, "Parlaklık (%) — Panel",
+                );
+                limit_text_input(
+                    &mut drafts, ui, "device-path", "Panel", LimitKind::Contrast,
+                    LimitBound::Max, BrightnessRange::sanitized(10, 90),
+                );
+            });
+        });
+        let tree = output.platform_output.accesskit_update.unwrap();
+        let find = |label| {
+            tree.nodes.iter().find_map(|(_, node)| (node.label() == Some(label)).then_some(node)).unwrap()
+        };
+        let slider = find("Parlaklık (%) — Panel");
+        assert_eq!(slider.role(), egui::accesskit::Role::Slider);
+        assert_eq!(slider.numeric_value(), Some(60.0));
+        assert_eq!(slider.min_numeric_value(), Some(20.0));
+        assert_eq!(slider.max_numeric_value(), Some(85.0));
+        let editor = find("Kontrast üst sınırı (%) — Panel");
+        assert_eq!(editor.role(), egui::accesskit::Role::TextInput);
+        assert_eq!(editor.value(), Some("90"));
+    }
 
     #[test]
     fn slider_commits_only_at_the_requested_time() {
@@ -1739,6 +1934,7 @@ mod tests {
     fn test_app() -> DimKitApp {
         DimKitApp {
             window_title: "headless-test".into(),
+            appearance: Appearance::standard(egui::Theme::Dark),
             controller: UiController::Test { writes: std::cell::RefCell::new(Vec::new()) },
             tray: None,
             config: ConfigStore::new_ephemeral(AppConfig::default()),
@@ -1954,7 +2150,7 @@ mod tests {
                 let range = self.config.range_for("panel");
                 let mut limit = None;
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    limit = limit_text_input(&mut self.drafts, ui, field, "panel", LimitKind::Brightness, LimitBound::Max, range);
+                    limit = limit_text_input(&mut self.drafts, ui, "panel", "panel", LimitKind::Brightness, LimitBound::Max, range);
                 });
                 if let Some(limit) = limit {
                     commit_monitor_limit(&self.config, LimitKind::Brightness, "panel", limit,
