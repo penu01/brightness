@@ -8,7 +8,8 @@ use windows::Win32::System::Com::{
     RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IMPERSONATE,
 };
 use windows::Win32::System::Ole::{
-    SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetElemsize, SafeArrayGetLBound, SafeArrayGetUBound,
+    SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetElemsize, SafeArrayGetLBound,
+    SafeArrayGetUBound,
 };
 use windows::Win32::System::Variant::{VT_ARRAY, VT_I4, VT_UI1, VT_UI4};
 use windows::Win32::System::Wmi::{
@@ -22,6 +23,8 @@ pub const WMI_QUERY_TIMEOUT_MS: i32 = 2_500;
 const WMI_QUERY_TIMEOUT: Duration = Duration::from_millis(WMI_QUERY_TIMEOUT_MS as u64);
 const READBACK_TIMEOUT: Duration = Duration::from_millis(900);
 const READBACK_INTERVAL: Duration = Duration::from_millis(60);
+const ZERO_STEP_SETTLE_TIME: Duration = Duration::from_millis(400);
+const ZERO_STABLE_TIME: Duration = Duration::from_millis(220);
 
 fn check_wmi_next(hr: HRESULT, returned: u32, not_found_msg: &str) -> Result<(), String> {
     // Check WBEM_S_TIMEDOUT (0x00040004) first because its severity bit is S_OK (hr.is_ok() == true)
@@ -77,7 +80,8 @@ fn brightness_percent(value: &VARIANT) -> Result<u32, String> {
             _ => None,
         }
     };
-    value.filter(|&percent| percent <= 100)
+    value
+        .filter(|&percent| percent <= 100)
         .ok_or_else(|| "CurrentBrightness geçersiz".to_string())
 }
 
@@ -89,7 +93,10 @@ fn supported_levels(object: &IWbemClassObject) -> Option<Vec<u8>> {
         if raw.vt != (VT_ARRAY.0 | VT_UI1.0) {
             return None;
         }
-        let array = raw.Anonymous.parray.cast::<windows::Win32::System::Com::SAFEARRAY>();
+        let array = raw
+            .Anonymous
+            .parray
+            .cast::<windows::Win32::System::Com::SAFEARRAY>();
         if array.is_null() || SafeArrayGetDim(array) != 1 || SafeArrayGetElemsize(array) != 1 {
             return None;
         }
@@ -132,14 +139,44 @@ fn verify_binding(id: &str, expected: &EnumeratedDisplay) -> Result<(), String> 
     }
 }
 
+fn zero_transition_step(
+    current: Option<u32>,
+    target: u8,
+    supported: &[u8],
+    range: BrightnessRange,
+) -> Option<u8> {
+    let crosses_zero = (current == Some(0) && target > 1)
+        || (target == 0 && current.is_some_and(|level| level > 1));
+    (crosses_zero
+        && (range.min..=range.max).contains(&1)
+        && supported.contains(&0)
+        && supported.contains(&1))
+    .then_some(1)
+}
+
 pub enum BrightnessWrite {
-    Confirmed(u32),
     ReadBack {
         target: EnumeratedDisplay,
         instance: String,
         expected: u32,
+        stable_for: Duration,
     },
-    Failed(String),
+    Failed(BrightnessWriteError),
+}
+
+#[derive(Debug)]
+pub struct BrightnessWriteError {
+    pub message: String,
+    pub observed: Option<u32>,
+}
+
+impl From<String> for BrightnessWriteError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            observed: None,
+        }
+    }
 }
 
 pub struct WmiBrightnessClient {
@@ -278,7 +315,8 @@ impl WmiBrightnessClient {
     fn read_brightness(object: &IWbemClassObject) -> Result<u32, String> {
         unsafe {
             let mut val = VARIANT::default();
-            object.Get(w!("CurrentBrightness"), 0, &mut val, None, None)
+            object
+                .Get(w!("CurrentBrightness"), 0, &mut val, None, None)
                 .map_err(|e| format!("CurrentBrightness okunamadı: {e}"))?;
             brightness_percent(&val)
         }
@@ -308,16 +346,18 @@ impl WmiBrightnessClient {
             |name| matches_monitor_path(target_id, name),
             Instant::now() + WMI_QUERY_TIMEOUT,
         )?;
-        let Some(level) = nearest_level(
-            percent,
-            &supported_levels(&reading).unwrap_or_default(),
-            range,
-        ) else {
-            return Ok(BrightnessWrite::Failed(format!(
-                "WMI ekranı %{}–%{} aralığında bir parlaklık seviyesi desteklemiyor",
-                range.min, range.max
-            )));
+        let supported = supported_levels(&reading).unwrap_or_default();
+        let Some(level) = nearest_level(percent, &supported, range) else {
+            return Ok(BrightnessWrite::Failed(
+                format!(
+                    "WMI ekranı %{}–%{} aralığında bir parlaklık seviyesi desteklemiyor",
+                    range.min, range.max
+                )
+                .into(),
+            ));
         };
+        let current = Self::read_brightness(&reading).ok();
+        let step = zero_transition_step(current, level, &supported, range);
         let (instance, _) = self.active_instance(
             "SELECT * FROM WmiMonitorBrightnessMethods WHERE Active = TRUE",
             |name| name.eq_ignore_ascii_case(&instance_name),
@@ -377,90 +417,128 @@ impl WmiBrightnessClient {
 
             // WMI COM Put() maps CIM_UINT32 -> VT_I4 (i32) and CIM_UINT8 -> VT_UI1 (u8)
             let timeout_var = VARIANT::from(0i32);
-            let brightness_var = VARIANT::from(level);
-
             in_params
                 .Put(PCWSTR(timeout_wide.as_ptr()), 0, &timeout_var, 0)
                 .map_err(|e| format!("Timeout parametresi ayarlanamadı: {e}"))?;
-            in_params
-                .Put(PCWSTR(brightness_wide.as_ptr()), 0, &brightness_var, 0)
-                .map_err(|e| format!("Brightness parametresi ayarlanamadı: {e}"))?;
 
             let method_bstr = BSTR::from("WmiSetBrightness");
-            let mut output = None;
-            verify_binding(target_id, &target)?;
-            if let Err(error) = services.ExecMethod(
-                    &relpath,
-                    &method_bstr,
-                    Default::default(),
-                    None,
-                    &in_params,
-                    Some(&mut output),
-                    None,
-            ) {
-                // The provider may have performed the write before the call
-                // failed. Do not resend the command as a reconnect retry.
-                return Ok(BrightnessWrite::Failed(format!(
-                    "WmiSetBrightness çağrısı başarısız: {error}"
-                )));
-            }
+            let write_level = |level: u8| -> Result<(), String> {
+                let brightness = VARIANT::from(level);
+                in_params
+                    .Put(PCWSTR(brightness_wide.as_ptr()), 0, &brightness, 0)
+                    .map_err(|e| format!("Brightness parametresi ayarlanamadı: {e}"))?;
+                verify_binding(target_id, &target)?;
+                let mut output = None;
+                services
+                    .ExecMethod(
+                        &relpath,
+                        &method_bstr,
+                        Default::default(),
+                        None,
+                        &in_params,
+                        Some(&mut output),
+                        None,
+                    )
+                    .map_err(|error| format!("WmiSetBrightness çağrısı başarısız: {error}"))?;
 
-            let status = output.and_then(|output| {
-                let mut status = VARIANT::default();
-                output.Get(w!("ReturnValue"), 0, &mut status, None, None).ok()?;
-                method_status(&status)
-            });
-            match status {
-                Some(0) => {
-                    return Ok(match verify_binding(target_id, &target) {
-                        Ok(()) => BrightnessWrite::Confirmed(level.into()),
-                        Err(error) => BrightnessWrite::Failed(error),
+                let status = output.and_then(|output| {
+                    let mut status = VARIANT::default();
+                    output
+                        .Get(w!("ReturnValue"), 0, &mut status, None, None)
+                        .ok()?;
+                    method_status(&status)
+                });
+                if let Some(code) = status.filter(|&code| code != 0) {
+                    return Err(format!("WmiSetBrightness hata kodu: {code}"));
+                }
+                Ok(())
+            };
+
+            if let Some(step) = step {
+                let confirmed = write_level(step)
+                    .map_err(BrightnessWriteError::from)
+                    .and_then(|()| {
+                        self.confirm_brightness(
+                            target_id,
+                            &target,
+                            &instance_name,
+                            u32::from(step),
+                            Duration::ZERO,
+                        )
                     });
+                match confirmed {
+                    // The driver can report the step before it has finished applying it.
+                    Ok(_) => std::thread::sleep(ZERO_STEP_SETTLE_TIME),
+                    Err(error) => return Ok(BrightnessWrite::Failed(error)),
                 }
-                Some(code) => {
-                    return Ok(BrightnessWrite::Failed(format!(
-                        "WmiSetBrightness hata kodu: {code}"
-                    )));
-                }
-                None => {}
+            }
+            if let Err(message) = write_level(level) {
+                // The provider may already have acted. Do not reconnect and resend.
+                return Ok(BrightnessWrite::Failed(BrightnessWriteError {
+                    message,
+                    observed: step.map(u32::from),
+                }));
             }
         }
+        // A successful method call still needs confirmation from CurrentBrightness.
         Ok(BrightnessWrite::ReadBack {
             target,
             instance: instance_name,
             expected: level.into(),
+            stable_for: if level == 0 || current == Some(0) {
+                ZERO_STABLE_TIME
+            } else {
+                Duration::ZERO
+            },
         })
     }
 
-    pub fn complete_brightness(&self, write: BrightnessWrite) -> Result<u32, String> {
+    pub fn complete_brightness(&self, write: BrightnessWrite) -> Result<u32, BrightnessWriteError> {
         match write {
-            BrightnessWrite::Confirmed(level) => Ok(level),
             BrightnessWrite::Failed(error) => Err(error),
             BrightnessWrite::ReadBack {
                 target,
                 instance,
                 expected,
+                stable_for,
             } => {
                 let id = target
                     .target_id
                     .as_deref()
                     .ok_or_else(|| "WMI monitör kimliği bulunamadı".to_string())?;
-                poll_brightness(expected, READBACK_TIMEOUT, READBACK_INTERVAL, |deadline| {
-                    verify_binding(id, &target)?;
-                    let (object, current_instance) = self.active_instance(
-                        "SELECT CurrentBrightness, InstanceName FROM WmiMonitorBrightness WHERE Active = TRUE",
-                        |name| matches_monitor_path(id, name),
-                        deadline,
-                    )?;
-                    if !current_instance.eq_ignore_ascii_case(&instance) {
-                        return Err("Aktif WMI monitör örneği değişti".to_string());
-                    }
-                    let brightness = Self::read_brightness(&object)?;
-                    verify_binding(id, &target)?;
-                    Ok(brightness)
-                })
+                self.confirm_brightness(id, &target, &instance, expected, stable_for)
             }
         }
+    }
+
+    fn confirm_brightness(
+        &self,
+        id: &str,
+        target: &EnumeratedDisplay,
+        instance: &str,
+        expected: u32,
+        stable_for: Duration,
+    ) -> Result<u32, BrightnessWriteError> {
+        poll_brightness(
+            expected,
+            READBACK_TIMEOUT,
+            READBACK_INTERVAL,
+            stable_for,
+            |deadline| {
+                verify_binding(id, target)?;
+                let (object, current_instance) = self.active_instance(
+                "SELECT CurrentBrightness, InstanceName FROM WmiMonitorBrightness WHERE Active = TRUE",
+                |name| matches_monitor_path(id, name),
+                deadline,
+            )?;
+                if !current_instance.eq_ignore_ascii_case(instance) {
+                    return Err("Aktif WMI monitör örneği değişti".to_string());
+                }
+                let brightness = Self::read_brightness(&object)?;
+                verify_binding(id, target)?;
+                Ok(brightness)
+            },
+        )
     }
 }
 
@@ -468,23 +546,41 @@ fn poll_brightness(
     expected: u32,
     timeout: Duration,
     interval: Duration,
+    stable_for: Duration,
     mut read: impl FnMut(Instant) -> Result<u32, String>,
-) -> Result<u32, String> {
+) -> Result<u32, BrightnessWriteError> {
     let deadline = Instant::now() + timeout;
     let mut observed = None;
     let mut last_error = "zaman aşımı".to_string();
+    let mut matched_since = None;
     while Instant::now() < deadline {
         match read(deadline) {
-            Ok(actual) if actual == expected => return Ok(actual),
-            Ok(actual) => observed = Some(actual),
-            Err(error) => last_error = error,
+            Ok(actual) => {
+                observed = Some(actual);
+                if actual == expected {
+                    if matched_since.get_or_insert_with(Instant::now).elapsed() >= stable_for {
+                        return Ok(actual);
+                    }
+                } else {
+                    matched_since = None;
+                }
+            }
+            Err(error) => {
+                matched_since = None;
+                last_error = error;
+            }
         }
         std::thread::sleep(interval.min(deadline.saturating_duration_since(Instant::now())));
     }
-    let detail = observed.map_or(last_error, |actual| format!("okunan %{actual}"));
-    Err(format!(
-        "WMI parlaklık değişikliği doğrulanamadı: istenen %{expected}, {detail}"
-    ))
+    let detail = match observed {
+        Some(actual) if actual == expected => "değer sabit kalmadı".to_string(),
+        Some(actual) => format!("okunan %{actual}"),
+        None => last_error,
+    };
+    Err(BrightnessWriteError {
+        message: format!("WMI parlaklık değişikliği doğrulanamadı: istenen %{expected}, {detail}"),
+        observed,
+    })
 }
 
 #[cfg(test)]
@@ -493,19 +589,64 @@ mod tests {
     use windows::Win32::Foundation::{E_FAIL, S_FALSE, S_OK};
 
     #[test]
+    fn zero_transition_only_steps_through_supported_in_range_one_percent() {
+        let full = BrightnessRange::default();
+        let supported = [0, 1, 42, 100];
+        assert_eq!(zero_transition_step(Some(42), 0, &supported, full), Some(1));
+        assert_eq!(zero_transition_step(Some(0), 42, &supported, full), Some(1));
+        for (current, target) in [(Some(0), 1), (Some(1), 0), (Some(42), 100), (None, 0)] {
+            assert_eq!(
+                zero_transition_step(current, target, &supported, full),
+                None
+            );
+        }
+        assert_eq!(zero_transition_step(Some(42), 0, &[0, 42], full), None);
+        let limited = BrightnessRange { min: 10, max: 100 };
+        assert_eq!(zero_transition_step(Some(0), 42, &supported, limited), None);
+    }
+
+    #[test]
     fn readback_waits_for_the_supported_level() {
         let target = nearest_level(47, &[40, 50, 60], BrightnessRange::default()).unwrap();
         let mut readings = [Err("geçersiz".to_string()), Ok(40), Ok(50)].into_iter();
-        assert_eq!(
-            poll_brightness(
-                target.into(),
-                Duration::from_secs(1),
-                Duration::from_millis(1),
-                |_| readings.next().unwrap()
-            ),
-            Ok(50),
-        );
-        assert!(poll_brightness(50, Duration::from_millis(1), Duration::ZERO, |_| Ok(40)).is_err());
+        let actual = poll_brightness(
+            target.into(),
+            Duration::from_secs(1),
+            Duration::from_millis(1),
+            Duration::ZERO,
+            |_| readings.next().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(actual, 50);
+    }
+
+    #[test]
+    fn readback_reports_observed_level_when_maximum_request_does_not_apply() {
+        let error = poll_brightness(
+            100,
+            Duration::from_millis(20),
+            Duration::from_millis(5),
+            Duration::ZERO,
+            |_| Ok(50),
+        )
+        .unwrap_err();
+        assert_eq!(error.observed, Some(50));
+        assert!(error.message.contains("okunan %50"));
+    }
+
+    #[test]
+    fn zero_readback_waits_after_the_value_rebounds() {
+        let mut samples = [0, 1, 0].into_iter();
+        let level = poll_brightness(
+            0,
+            Duration::from_secs(1),
+            Duration::from_millis(5),
+            Duration::from_millis(15),
+            |_| Ok(samples.next().unwrap_or(0)),
+        )
+        .unwrap();
+        assert_eq!(level, 0);
+        assert_eq!(samples.next(), None);
     }
 
     #[test]

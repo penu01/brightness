@@ -7,7 +7,7 @@ mod single_instance;
 mod tray;
 mod ui;
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, ConfigStore};
 use crate::display::wmi::WmiBrightnessClient;
 use crate::display::{gamma, probe_all_monitors, probe_with_diagnostics, BackendKind};
 use crate::renderer::RenderBackend;
@@ -91,12 +91,21 @@ fn main() -> ExitCode {
     };
 
     let app_started = Cell::new(false);
-    let backends = renderer.as_ref().map_or(
-        RenderBackend::FALLBACK_ORDER.as_slice(),
-        std::slice::from_ref,
-    );
+    let config = ConfigStore::new(AppConfig::load());
+    let preferred = config.render_backend();
+    let backends = match renderer {
+        Some(backend) => vec![backend],
+        None => preferred
+            .into_iter()
+            .chain(
+                RenderBackend::FALLBACK_ORDER
+                    .into_iter()
+                    .filter(|backend| Some(*backend) != preferred),
+            )
+            .collect(),
+    };
     let mut errors = Vec::new();
-    for &backend in backends {
+    for backend in backends {
         match backend.run(
             "DimKit",
             native_options.clone(),
@@ -107,6 +116,8 @@ fn main() -> ExitCode {
                     WINDOW_TITLE.to_string(),
                     start_minimized,
                     instance.show_listener_starter(),
+                    config.clone(),
+                    backend,
                 )))
             }),
         ) {
@@ -326,7 +337,9 @@ fn apply_sync(
     match m.backend {
         BackendKind::Wmi => {
             let client = wmi_client.ok_or_else(|| "WMI bağlantısı yok".to_string())?;
-            client.complete_brightness(client.request_brightness(&m.id, val, Default::default())?)
+            client
+                .complete_brightness(client.request_brightness(&m.id, val, Default::default())?)
+                .map_err(|error| error.message)
         }
         BackendKind::DdcCi => m.write_ddc_brightness(val).map(|()| val),
         BackendKind::SoftwareGamma => {

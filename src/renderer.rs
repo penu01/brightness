@@ -1,7 +1,12 @@
 use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetupCreateNew};
 use glutin::display::{with_angle_backend, AngleBackend};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+const DX12_MAX_NON_SAMPLER_BINDINGS: u32 = 4096;
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum RenderBackend {
     OpenGl,
     Dx12,
@@ -10,7 +15,7 @@ pub enum RenderBackend {
 }
 
 impl RenderBackend {
-    pub const FALLBACK_ORDER: [Self; 4] = [Self::OpenGl, Self::Dx12, Self::Dx11, Self::Dx9];
+    pub const FALLBACK_ORDER: [Self; 4] = [Self::Dx11, Self::OpenGl, Self::Dx12, Self::Dx9];
 
     pub fn from_flag(flag: &str) -> Option<Self> {
         match flag {
@@ -41,16 +46,27 @@ impl RenderBackend {
             Self::OpenGl => eframe::run_native(app_name, options, create_app),
             Self::Dx12 => {
                 options.renderer = eframe::Renderer::Wgpu;
-                options.wgpu_options = WgpuConfiguration {
-                    wgpu_setup: WgpuSetupCreateNew {
-                        instance_descriptor: wgpu::InstanceDescriptor {
-                            backends: wgpu::Backends::DX12,
-                            ..Default::default()
-                        },
-                        power_preference: wgpu::PowerPreference::LowPower,
+                let mut setup = WgpuSetupCreateNew {
+                    instance_descriptor: wgpu::InstanceDescriptor {
+                        backends: wgpu::Backends::DX12,
                         ..Default::default()
-                    }
-                    .into(),
+                    },
+                    power_preference: wgpu::PowerPreference::LowPower,
+                    ..Default::default()
+                };
+                let default_device_descriptor = setup.device_descriptor;
+                setup.device_descriptor = Arc::new(move |adapter| {
+                    let mut descriptor = default_device_descriptor(adapter);
+                    descriptor.memory_hints = wgpu::MemoryHints::MemoryUsage;
+                    // wgpu sizes its shader-visible DX12 resource heap from this limit.
+                    descriptor.required_limits.max_non_sampler_bindings = descriptor
+                        .required_limits
+                        .max_non_sampler_bindings
+                        .min(DX12_MAX_NON_SAMPLER_BINDINGS);
+                    descriptor
+                });
+                options.wgpu_options = WgpuConfiguration {
+                    wgpu_setup: setup.into(),
                     ..Default::default()
                 };
                 eframe::run_native(app_name, options, create_app)

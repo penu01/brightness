@@ -850,10 +850,16 @@ impl Worker {
                         |client| client.request_brightness(&id, percent, range),
                     )
                     .and_then(|write| {
-                        self.wmi_client
+                        let result = self.wmi_client
                             .as_ref()
                             .ok_or_else(|| "WMI bağlantısı yok".to_string())?
-                            .complete_brightness(write)
+                            .complete_brightness(write);
+                        result.map_err(|error| {
+                            if let Some(actual) = error.observed {
+                                self.monitors[idx].brightness = actual;
+                            }
+                            error.message
+                        })
                     })
                 }
                 BackendKind::DdcCi => {

@@ -32,7 +32,7 @@ Tek dosyalı kurulum için `build.bat` sonrasında PowerShell’den `powershell 
 
 ## Grafik uyumluluğu
 
-DimKit arayüzü sırasıyla OpenGL, Direct3D 12, Direct3D 11 ve Direct3D 9 ile başlatmayı dener. Belirli bir Direct3D sürümünü denemek için DimKit’i kapatıp `DimKit.exe --dx11`, `DimKit.exe --dx9` veya `DimKit.exe --dx12` komutunu çalıştırın. `--compat` seçeneği Direct3D 12’yi seçer. Direct3D 9 ve 11, paketle gelen ANGLE kitaplıklarını kullanır. Aşağıdaki komutlarla arayüzü açmadan ekranları listeleyebilir veya parlaklığı ayarlayabilirsiniz.
+Ayarlar → Grafik altyapısı altında **Otomatik** seçiliyken DimKit sırasıyla Direct3D 11, OpenGL, Direct3D 12 ve Direct3D 9 ile başlatmayı dener. Buradan bir altyapı seçip DimKit’i yeniden başlatabilirsiniz. Belirli bir Direct3D sürümünü komut satırından denemek için DimKit’i kapatıp `DimKit.exe --dx11`, `DimKit.exe --dx9` veya `DimKit.exe --dx12` komutunu çalıştırın. `--compat` seçeneği Direct3D 12’yi seçer. Direct3D 9 ve 11, paketle gelen ANGLE kitaplıklarını kullanır. Aşağıdaki komutlarla arayüzü açmadan ekranları listeleyebilir veya parlaklığı ayarlayabilirsiniz.
 
 ## Komut Satırı (CLI)
 ```powershell

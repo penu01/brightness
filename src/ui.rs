@@ -1,8 +1,11 @@
 mod appearance;
 
 use self::appearance::Appearance;
-use crate::config::{self, AppConfig, BrightnessRange, ConfigStore};
+#[cfg(test)]
+use crate::config::AppConfig;
+use crate::config::{self, BrightnessRange, ConfigStore};
 use crate::display::{BackendKind, DisplayController, MonitorState, SharedDisplayState};
+use crate::renderer::RenderBackend;
 use crate::tray::{AppTray, TrayAction};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, RichText, Stroke, Vec2,
@@ -327,6 +330,7 @@ pub struct DimKitApp {
     controller: UiController,
     tray: Option<AppTray>,
     config: ConfigStore,
+    active_renderer: RenderBackend,
     autostart: Arc<AtomicBool>,
     window_visible: Arc<AtomicBool>,
     quit_requested: Arc<AtomicBool>,
@@ -344,6 +348,7 @@ pub struct DimKitApp {
     feedback_msg: Option<String>,
     pending_brightness: HashMap<String, u32>,
     pending_contrast: HashMap<String, u32>,
+    pending_boost: HashMap<String, u32>,
     limit_drafts: LimitDrafts,
     #[cfg(test)]
     test_actions: Vec<TrayAction>,
@@ -359,12 +364,13 @@ impl DimKitApp {
         window_title: String,
         start_minimized: bool,
         show_listener: crate::single_instance::ShowListenerStarter,
+        config: ConfigStore,
+        active_renderer: RenderBackend,
     ) -> Self {
         appearance::load_system_font(&cc.egui_ctx);
         let appearance = Appearance::system(&cc.egui_ctx);
         appearance.apply(&cc.egui_ctx);
 
-        let config = ConfigStore::new(AppConfig::load());
         let window_visible = Arc::new(AtomicBool::new(!start_minimized));
         let quit_requested = Arc::new(AtomicBool::new(false));
         let show_requested = Arc::new(AtomicBool::new(false));
@@ -432,6 +438,7 @@ impl DimKitApp {
             controller: UiController::Live(controller),
             tray,
             config,
+            active_renderer,
             autostart,
             window_visible,
             quit_requested,
@@ -449,6 +456,7 @@ impl DimKitApp {
             feedback_msg: startup_warning,
             pending_brightness: HashMap::new(),
             pending_contrast: HashMap::new(),
+            pending_boost: HashMap::new(),
             limit_drafts: LimitDrafts::default(),
             #[cfg(test)]
             test_actions: Vec::new(),
@@ -485,12 +493,37 @@ impl DimKitApp {
                 0.0
             };
             let settings_rows = monitors.iter().filter(|m| m.target_verified).count() as f32;
-            h += 76.0 + (settings_rows * 106.0) + (contrast_rows * 24.0) + feedback_rows;
+            h += 124.0 + (settings_rows * 106.0) + (contrast_rows * 24.0) + feedback_rows;
         }
         if self.config.save_error().is_some() {
             h += 30.0;
         }
         (h + FOOTER_HEIGHT).max(124.0)
+    }
+
+    fn render_graphics_settings(&self, ui: &mut egui::Ui) {
+        let saved = self.config.render_backend();
+        let mut selected = saved;
+        ui.horizontal(|ui| {
+            ui.label("Grafik altyapısı");
+            let combo = egui::ComboBox::from_id_salt("render_backend")
+                .selected_text(selected.map_or("Otomatik", RenderBackend::name))
+                .width(112.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut selected, None, "Otomatik");
+                    for backend in RenderBackend::FALLBACK_ORDER {
+                        ui.selectable_value(&mut selected, Some(backend), backend.name());
+                    }
+                });
+            focus_outline(ui, &combo.response);
+        });
+        if selected != saved {
+            self.config.update(|config| config.render_backend = selected);
+        }
+        ui.small(format!(
+            "Etkin: {} · Seçim sonraki açılışta uygulanır.",
+            self.active_renderer.name()
+        ));
     }
 
     fn anchor_above_tray(&mut self, ctx: &egui::Context, height: f32, force: bool) {
@@ -520,6 +553,7 @@ impl DimKitApp {
         self.show_settings = self.startup_warning;
         self.pending_brightness.clear();
         self.pending_contrast.clear();
+        self.pending_boost.clear();
         let height = self.compute_flyout_height(monitors);
         self.anchor_above_tray(ctx, height, true);
         crate::tray::win32_show_flyout(&self.window_title);
@@ -535,6 +569,7 @@ impl DimKitApp {
         self.last_geometry = None;
         self.pending_brightness.clear();
         self.pending_contrast.clear();
+        self.pending_boost.clear();
         self.limit_drafts.0.clear();
         self.limit_drafts.1.clear();
         if from_focus_loss {
@@ -998,8 +1033,11 @@ impl DimKitApp {
                                             if !on_release {
                                                 self.pending_brightness.clear();
                                                 self.pending_contrast.clear();
+                                                self.pending_boost.clear();
                                             }
                                         }
+
+                                        self.render_graphics_settings(ui);
 
                                         for m in state.monitors.iter().filter(|m| m.target_verified) {
                                             ui.push_id(("settings", &m.id), |ui| {
@@ -1035,7 +1073,8 @@ impl DimKitApp {
                                                     self.controller.set_software_mode(&m.id, sw);
                                                 }
 
-                                                let mut boost = m.software_boost;
+                                                let mut boost = self.pending_boost.get(&m.id)
+                                                    .copied().unwrap_or(m.software_boost);
                                                 ui.horizontal(|ui| {
                                                     ui.label(
                                                         RichText::new("Yazılım artırma (deneysel):")
@@ -1053,37 +1092,20 @@ impl DimKitApp {
                                                     ui.with_layout(
                                                         Layout::right_to_left(Align::Center),
                                                         |ui| {
-                                                            if boost > 0
-                                                                && simple_icon_button(
+                                                            let reset = ui.add_enabled_ui(boost > 0, |ui| {
+                                                                simple_icon_button(
                                                                     ui,
                                                                     SimpleIcon::Reset,
                                                                     colors.secondary,
                                                                     &format!("Yazılım artırmayı kapat — {}", m.friendly_name),
                                                                     None,
                                                                 )
-                                                                    .clicked()
-                                                            {
-                                                                boost = 0;
-                                                                self.controller
-                                                                    .set_software_boost(&m.id, 0);
-                                                            }
-
-                                                            let label_txt = if boost == 0 {
-                                                                "Kapalı".to_string()
-                                                            } else {
-                                                                format!("+{boost}")
-                                                            };
-                                                            ui.label(
-                                                                RichText::new(label_txt)
-                                                                    .size(11.0)
-                                                                    .color(if boost > 0 {
-                                                                        colors.accent
-                                                                    } else {
-                                                                        colors.secondary
-                                                                    }),
-                                                            );
+                                                            }).inner;
+                                                            let previous = boost;
+                                                            let editor = software_boost_value(ui, &mut boost, &m.friendly_name);
+                                                            let edited = boost != previous;
                                                             ui.spacing_mut().slider_width = 76.0;
-                                                            let b_resp = monitor_slider(
+                                                            let slider = monitor_slider(
                                                                 ui,
                                                                 egui::Slider::new(
                                                                     &mut boost,
@@ -1094,9 +1116,22 @@ impl DimKitApp {
                                                                 true,
                                                                 &format!("Yazılım artırma (deneysel) — {}", m.friendly_name),
                                                             );
-                                                            if b_resp.changed() {
-                                                                self.controller
-                                                                    .set_software_boost(&m.id, boost);
+                                                            let response = if edited || editor.drag_stopped() {
+                                                                editor
+                                                            } else {
+                                                                slider
+                                                            };
+                                                            if reset.clicked() {
+                                                                self.pending_boost.remove(&m.id);
+                                                                self.controller.set_software_boost(&m.id, 0);
+                                                            } else if let Some(level) = slider_commit_value(
+                                                                &response,
+                                                                on_release,
+                                                                &mut self.pending_boost,
+                                                                &m.id,
+                                                                boost,
+                                                            ) {
+                                                                self.controller.set_software_boost(&m.id, level);
                                                             }
                                                         },
                                                     );
@@ -1209,6 +1244,7 @@ impl DimKitApp {
                                             {
                                                 if self.show_settings {
                                                     self.commit_limit_drafts(&state.monitors);
+                                                    self.pending_boost.clear();
                                                 }
                                                 self.show_settings = !self.show_settings;
                                             }
@@ -1436,6 +1472,19 @@ fn draw_simple_icon(
     if ui.is_rect_visible(rect) {
         paint_simple_icon(ui.painter(), rect, icon, color);
     }
+    response
+}
+
+fn software_boost_value(ui: &mut egui::Ui, boost: &mut u32, monitor: &str) -> egui::Response {
+    let response = ui
+        .add(
+            egui::DragValue::new(boost)
+                .range(0..=crate::display::gamma::MAX_BOOST_LEVEL)
+                .update_while_editing(false),
+        )
+        .on_hover_text("Değeri yazmak için tıklayın ve Enter’a basın. 0 artırmayı kapatır.");
+    set_accessible_label(&response, &format!("Yazılım artırma değeri (%) — {monitor}"));
+    focus_outline(ui, &response);
     response
 }
 
@@ -1890,6 +1939,39 @@ mod tests {
     }
 
     #[test]
+    fn software_boost_value_accepts_typing_and_commits_on_enter() {
+        let ctx = egui::Context::default();
+        let mut boost = 15;
+        let mut frame = |events| {
+            let mut rect = egui::Rect::NOTHING;
+            let _ = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        rect = software_boost_value(ui, &mut boost, "Panel").rect;
+                    });
+                },
+            );
+            (rect, boost)
+        };
+        let pos = frame(vec![]).0.center();
+        let pointer_button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![egui::Event::PointerMoved(pos), pointer_button(true)]);
+        frame(vec![pointer_button(false)]);
+        assert_eq!(frame(vec![egui::Event::Text("42".into())]).1, 15);
+        assert_eq!(frame(vec![pressed(Key::Enter)]).1, 42);
+        assert_eq!(frame(vec![]).1, 42);
+    }
+
+    #[test]
     fn slider_commits_only_at_the_requested_time() {
         use egui::response::Flags;
 
@@ -1938,6 +2020,7 @@ mod tests {
             controller: UiController::Test { writes: std::cell::RefCell::new(Vec::new()) },
             tray: None,
             config: ConfigStore::new_ephemeral(AppConfig::default()),
+            active_renderer: RenderBackend::OpenGl,
             autostart: Arc::new(AtomicBool::new(false)),
             window_visible: Arc::new(AtomicBool::new(true)),
             quit_requested: Arc::new(AtomicBool::new(false)),
@@ -1955,6 +2038,7 @@ mod tests {
             feedback_msg: None,
             pending_brightness: HashMap::new(),
             pending_contrast: HashMap::new(),
+            pending_boost: HashMap::new(),
             limit_drafts: LimitDrafts::default(),
             test_actions: Vec::new(),
             test_present: true,

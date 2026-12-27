@@ -1,3 +1,4 @@
+use crate::renderer::RenderBackend;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -60,6 +61,8 @@ impl BrightnessRange {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AppConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_backend: Option<RenderBackend>,
     #[serde(default)]
     pub sync_enabled: bool,
     /// When true, brightness & contrast changes are only sent to displays when the user releases the slider
@@ -268,6 +271,10 @@ impl ConfigStore {
 
     pub fn apply_on_release(&self) -> bool {
         self.read(|c| c.apply_on_release)
+    }
+
+    pub fn render_backend(&self) -> Option<RenderBackend> {
+        self.read(|c| c.render_backend)
     }
 }
 
